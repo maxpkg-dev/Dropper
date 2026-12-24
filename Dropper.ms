@@ -59,14 +59,41 @@ struct DropperProcessResultData (
     isCancelled = false
 )
 
--- Lives only for one drop. The password is kept in memory to try it on nested archives and is never written anywhere.
-struct DropperPasswordSessionData (
-    lastPassword = undefined
+struct DropperArchiveProbeData (
+    isProtected = false,
+    isHeaderEncrypted = false,
+    testEntryName = ""
 )
 
-struct DropperArchiveUnlockData (
-    state = #failed,
-    passwordText = undefined
+-- One saved archive password. On disk the whole list is encrypted with Windows DPAPI for the current user.
+struct DropperSavedPasswordData (
+    passwordText = "",
+    labelText = "",
+    dateText = ""
+)
+
+-- state is #pending, #unlocked or #skipped.
+struct DropperProtectedArchiveData (
+    archiveFilePath = "",
+    fileName = "",
+    providerData = undefined,
+    probeData = undefined,
+    passwordText = undefined,
+    state = #pending
+)
+
+-- Lives only for one drop. Passwords stay in memory and are cleared when the drop ends; they are never logged.
+struct DropperPasswordSessionData (
+    protectedArchives = #(),
+    fittingPasswords = #(),
+    skippedArchiveNames = #()
+)
+
+-- action is #try, #skip or #skipAll.
+struct DropperPasswordPromptData (
+    action = #skipAll,
+    passwordText = undefined,
+    selectedIndices = #()
 )
 
 struct DropperPlacementData (
@@ -460,6 +487,8 @@ struct DropperAppManager (
     isBusy = false,
     isCancelRequested = false,
     isCurrentItemSkipped = false,
+    dropPasswordSession = undefined,
+    settingsPasswordList = undefined,
     isClosing = false,
 
     fn normalizeFolderPath folderPath = (
@@ -706,6 +735,103 @@ struct DropperAppManager (
             statusLabel.Refresh()
         )
         return true
+    ),
+
+    -- Saved archive passwords live in one file beside the settings. The whole file is encrypted with
+    -- Windows DPAPI for the current Windows user, so it cannot be read as text or on another computer.
+    fn getPasswordStorePath = (
+        return (scriptFolderPath + "Dropper.passwords.dat")
+    ),
+
+    fn getProtectedDataClass = (
+        try (dotNet.loadAssembly "System.Security") catch()
+        return (dotNetClass "System.Security.Cryptography.ProtectedData")
+    ),
+
+    fn getPasswordStoreEntropy = (
+        return ((dotNetClass "System.Text.Encoding").UTF8.GetBytes "Dropper.ArchivePasswords.v1")
+    ),
+
+    -- A store field is "b" plus Base64, so no field is ever empty and no text can break the line format.
+    fn encodeStoreField fieldText = (
+        if (fieldText == undefined or fieldText == "") do return "b"
+        return ("b" + (dotNetClass "System.Convert").ToBase64String ((dotNetClass "System.Text.Encoding").UTF8.GetBytes fieldText))
+    ),
+
+    fn decodeStoreField fieldText = (
+        if (fieldText == undefined or fieldText.count < 2) do return ""
+        return ((dotNetClass "System.Text.Encoding").UTF8.GetString ((dotNetClass "System.Convert").FromBase64String (substring fieldText 2 -1)))
+    ),
+
+    fn isSamePassword firstText secondText = (
+        return ((dotNetClass "System.String").CompareOrdinal firstText secondText == 0)
+    ),
+
+    -- Returns DropperSavedPasswordData records, the most recently used first. Never logs a password.
+    fn loadSavedPasswords = (
+        local savedPasswords = #()
+        local storePath = getPasswordStorePath()
+        if (not (dotNetClass "System.IO.File").Exists storePath) do return savedPasswords
+        try (
+            local protectedDataClass = getProtectedDataClass()
+            local encryptedBytes = (dotNetClass "System.IO.File").ReadAllBytes storePath
+            local plainBytes = protectedDataClass.Unprotect encryptedBytes (getPasswordStoreEntropy()) (dotNetClass "System.Security.Cryptography.DataProtectionScope").CurrentUser
+            local plainText = (dotNetClass "System.Text.Encoding").UTF8.GetString plainBytes
+            plainBytes = undefined
+            for recordLine in (filterString plainText "\n") do (
+                local recordFields = filterString recordLine "|"
+                if (recordFields.count >= 4 and recordFields[1] == "v1") do (
+                    local passwordText = decodeStoreField recordFields[2]
+                    if (passwordText != "") do append savedPasswords (DropperSavedPasswordData passwordText:passwordText labelText:(decodeStoreField recordFields[3]) dateText:(decodeStoreField recordFields[4]))
+                )
+            )
+            plainText = undefined
+        ) catch (
+            addLog "Saved archive passwords could not be read for this Windows user." severityLevel:2
+            savedPasswords = #()
+        )
+        return savedPasswords
+    ),
+
+    fn saveSavedPasswords savedPasswords = (
+        local storePath = getPasswordStorePath()
+        local fileClass = dotNetClass "System.IO.File"
+        if (savedPasswords.count == 0) do (
+            try (if (fileClass.Exists storePath) do fileClass.Delete storePath) catch (return false)
+            return true
+        )
+        local temporaryStorePath = scriptFolderPath + ".Dropper-" + createGuidString() + ".dat"
+        try (
+            local plainText = ""
+            for savedPassword in savedPasswords do (
+                plainText += "v1|" + (encodeStoreField savedPassword.passwordText) + "|" + (encodeStoreField savedPassword.labelText) + "|" + (encodeStoreField savedPassword.dateText) + "\n"
+            )
+            local plainBytes = (dotNetClass "System.Text.Encoding").UTF8.GetBytes plainText
+            plainText = undefined
+            local encryptedBytes = (getProtectedDataClass()).Protect plainBytes (getPasswordStoreEntropy()) (dotNetClass "System.Security.Cryptography.DataProtectionScope").CurrentUser
+            plainBytes = undefined
+            fileClass.WriteAllBytes temporaryStorePath encryptedBytes
+            fileClass.Copy temporaryStorePath storePath true
+            fileClass.Delete temporaryStorePath
+        ) catch (
+            try (if (fileClass.Exists temporaryStorePath) do fileClass.Delete temporaryStorePath) catch()
+            addLog "Dropper could not save the archive password." severityLevel:2
+            return false
+        )
+        return true
+    ),
+
+    -- Puts the password first in the saved list, labelled with the archive it opened last.
+    fn rememberPassword passwordText archiveFileName = (
+        if (passwordText == undefined or passwordText == "") do return false
+        local savedPasswords = loadSavedPasswords()
+        for passwordIndex = savedPasswords.count to 1 by -1 do (
+            if (isSamePassword savedPasswords[passwordIndex].passwordText passwordText) do deleteItem savedPasswords passwordIndex
+        )
+        local dateText = (dotNetClass "System.DateTime").Now.ToString "yyyy-MM-dd"
+        insertItem (DropperSavedPasswordData passwordText:passwordText labelText:archiveFileName dateText:dateText) savedPasswords 1
+        while (savedPasswords.count > 50) do deleteItem savedPasswords savedPasswords.count
+        return (saveSavedPasswords savedPasswords)
     ),
 
     fn getRandomPromotionData = (
@@ -1123,7 +1249,7 @@ struct DropperAppManager (
         local directoryClass = dotNetClass "System.IO.Directory"
         local pathClass = dotNetClass "System.IO.Path"
         local sourceFiles = directoryClass.GetFiles updateTask.stagingFolderPath "*" (dotNetClass "System.IO.SearchOption").AllDirectories
-        local excludedFiles = #("mzp.run", "mzp.run.ms", "_install.ms", "_uninstall.ms", "dropper.ini")
+        local excludedFiles = #("mzp.run", "mzp.run.ms", "_install.ms", "_uninstall.ms", "dropper.ini", "dropper.passwords.dat")
         local copyPlan = #()
         local metadataPlan = #()
         local backupRoot = stagedRoot + ".rollback"
@@ -1291,7 +1417,7 @@ struct DropperAppManager (
         helpTextBox.ScrollBars = (dotNetClass "System.Windows.Forms.RichTextBoxScrollBars").Vertical
         helpTextBox.DetectUrls = false
         helpTextBox.TabStop = false
-        helpTextBox.Rtf = "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Segoe UI;}}\\fs18 \\b Drag and drop files or folders into Dropper\\b0\\par \\par \\b Archives (.zip, .rar, .7z)\\b0\\par \\tab - Unpacks the archive into a folder.\\par \\tab - Finds a suitable 3D model inside.\\par \\tab - Imports the model into the current scene.\\par \\tab - Relinks textures when possible.\\par \\tab - Asks for the password of a protected archive.\\par \\par \\b Folders\\b0\\par \\tab - Finds a suitable 3D model in the folder.\\par \\tab - Imports it and relinks textures from the folder.\\par \\tab - Leaves the folder and its files unchanged.\\par \\par \\b 3D models (.max, .fbx, .obj and others)\\b0\\par \\tab - Imports or merges the model.\\par \\tab - Places imported objects on the floor.\\par \\tab - Handles duplicate names safely.\\par \\tab - Reconnects nearby texture files.\\par \\par \\b Reference images\\b0\\par \\tab - Creates one image plane for each picture.\\par \\tab - Keeps the original image proportions.\\par \\tab - Places the pictures next to each other.\\par}"
+        helpTextBox.Rtf = "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Segoe UI;}}\\fs18 \\b Drag and drop files or folders into Dropper\\b0\\par \\par \\b Archives (.zip, .rar, .7z)\\b0\\par \\tab - Unpacks the archive into a folder.\\par \\tab - Finds a suitable 3D model inside.\\par \\tab - Imports the model into the current scene.\\par \\tab - Relinks textures when possible.\\par \\tab - Opens protected archives with saved passwords, or asks once for all of them.\\par \\par \\b Folders\\b0\\par \\tab - Finds a suitable 3D model in the folder.\\par \\tab - Imports it and relinks textures from the folder.\\par \\tab - Leaves the folder and its files unchanged.\\par \\par \\b 3D models (.max, .fbx, .obj and others)\\b0\\par \\tab - Imports or merges the model.\\par \\tab - Places imported objects on the floor.\\par \\tab - Handles duplicate names safely.\\par \\tab - Reconnects nearby texture files.\\par \\par \\b Reference images\\b0\\par \\tab - Creates one image plane for each picture.\\par \\tab - Keeps the original image proportions.\\par \\tab - Places the pictures next to each other.\\par}"
         helpTextBox.SelectAll()
         helpTextBox.SelectionColor = themeTextColor()
         helpTextBox.Select 0 0
@@ -1425,8 +1551,49 @@ struct DropperAppManager (
 
     fn onSettingsFormClosed senderObject eventArgs = (
         settingsForm = undefined
+        settingsPasswordList = undefined
         enableAccelerators = true
         return true
+    ),
+
+    -- The list shows only where each password fit last and when; the passwords themselves are never shown.
+    fn refreshSavedPasswordList = (
+        if (settingsPasswordList == undefined) do return false
+        settingsPasswordList.Items.Clear()
+        local savedPasswords = loadSavedPasswords()
+        for savedPassword in savedPasswords do (
+            local labelText = if (savedPassword.labelText != "") then savedPassword.labelText else "Archive password"
+            settingsPasswordList.Items.Add (labelText + "   (" + savedPassword.dateText + ")")
+            savedPassword.passwordText = ""
+        )
+        if (savedPasswords.count == 0) do settingsPasswordList.Items.Add "No saved passwords"
+        settingsPasswordList.Enabled = (savedPasswords.count > 0)
+        return true
+    ),
+
+    fn onSettingsDeletePassword senderObject eventArgs = (
+        restartIdlePromotionTimer()
+        if (settingsPasswordList == undefined or not settingsPasswordList.Enabled) do return false
+        local selectedIndex = settingsPasswordList.SelectedIndex + 1
+        if (selectedIndex < 1) do return false
+        local savedPasswords = loadSavedPasswords()
+        if (selectedIndex <= savedPasswords.count) do (
+            deleteItem savedPasswords selectedIndex
+            saveSavedPasswords savedPasswords
+            addLog "A saved archive password was deleted."
+        )
+        for savedPassword in savedPasswords do savedPassword.passwordText = ""
+        return refreshSavedPasswordList()
+    ),
+
+    fn onSettingsClearPasswords senderObject eventArgs = (
+        restartIdlePromotionTimer()
+        if (settingsPasswordList == undefined or not settingsPasswordList.Enabled) do return false
+        local messageBoxClass = dotNetClass "System.Windows.Forms.MessageBox"
+        local answer = messageBoxClass.Show settingsForm "Delete all saved archive passwords?" "Dropper" (dotNetClass "System.Windows.Forms.MessageBoxButtons").YesNo (dotNetClass "System.Windows.Forms.MessageBoxIcon").Question
+        if (answer != (dotNetClass "System.Windows.Forms.DialogResult").Yes) do return false
+        if (saveSavedPasswords #()) do addLog "All saved archive passwords were deleted."
+        return refreshSavedPasswordList()
     ),
 
     fn addSettingsLabel parentControl captionContent xPosition yPosition controlWidth = (
@@ -1454,7 +1621,7 @@ struct DropperAppManager (
         settingsForm = dotNetObject "System.Windows.Forms.Form"
         settingsForm.Text = "Dropper Settings"
         settingsForm.FormBorderStyle = (dotNetClass "System.Windows.Forms.FormBorderStyle").FixedToolWindow
-        settingsForm.ClientSize = dotNetObject "System.Drawing.Size" 420 532
+        settingsForm.ClientSize = dotNetObject "System.Drawing.Size" 420 664
         settingsForm.MaximizeBox = false
         settingsForm.MinimizeBox = false
         settingsForm.ShowInTaskbar = false
@@ -1576,9 +1743,43 @@ struct DropperAppManager (
         applyCheckBoxTheme settingsUniqueLayerCheck
         safeMergeGroup.Controls.Add settingsUniqueLayerCheck
 
+        local passwordGroup = dotNetObject "System.Windows.Forms.GroupBox"
+        passwordGroup.Text = "Saved archive passwords"
+        passwordGroup.Location = dotNetObject "System.Drawing.Point" 10 370
+        passwordGroup.Size = dotNetObject "System.Drawing.Size" 400 124
+        applyGroupTheme passwordGroup
+        settingsForm.Controls.Add passwordGroup
+
+        settingsPasswordList = dotNetObject "System.Windows.Forms.ListBox"
+        settingsPasswordList.Location = dotNetObject "System.Drawing.Point" 12 22
+        settingsPasswordList.Size = dotNetObject "System.Drawing.Size" 376 62
+        settingsPasswordList.IntegralHeight = false
+        settingsPasswordList.BorderStyle = (dotNetClass "System.Windows.Forms.BorderStyle").FixedSingle
+        settingsPasswordList.BackColor = themeInputColor()
+        settingsPasswordList.ForeColor = themeTextColor()
+        passwordGroup.Controls.Add settingsPasswordList
+        refreshSavedPasswordList()
+
+        local deletePasswordButton = dotNetObject "System.Windows.Forms.Button"
+        deletePasswordButton.Text = "Delete"
+        deletePasswordButton.Location = dotNetObject "System.Drawing.Point" 12 90
+        deletePasswordButton.Size = dotNetObject "System.Drawing.Size" 84 26
+        applyButtonTheme deletePasswordButton
+        passwordGroup.Controls.Add deletePasswordButton
+
+        local clearPasswordsButton = dotNetObject "System.Windows.Forms.Button"
+        clearPasswordsButton.Text = "Clear all"
+        clearPasswordsButton.Location = dotNetObject "System.Drawing.Point" 102 90
+        clearPasswordsButton.Size = dotNetObject "System.Drawing.Size" 84 26
+        applyButtonTheme clearPasswordsButton
+        passwordGroup.Controls.Add clearPasswordsButton
+
+        local passwordNoteLabel = addSettingsLabel passwordGroup "Encrypted by Windows" 196 95 190
+        passwordNoteLabel.ForeColor = themeMutedTextColor()
+
         local aboutGroup = dotNetObject "System.Windows.Forms.GroupBox"
         aboutGroup.Text = "About"
-        aboutGroup.Location = dotNetObject "System.Drawing.Point" 10 370
+        aboutGroup.Location = dotNetObject "System.Drawing.Point" 10 502
         aboutGroup.Size = dotNetObject "System.Drawing.Size" 400 152
         applyGroupTheme aboutGroup
         settingsForm.Controls.Add aboutGroup
@@ -1628,11 +1829,15 @@ struct DropperAppManager (
         dotNet.addEventHandler groundLink "Click" onOpen3DGround
         dotNet.addEventHandler maxPkgLink "Click" onOpenMaxPkg
         dotNet.addEventHandler donateButton "Click" onDonate
+        dotNet.addEventHandler deletePasswordButton "Click" onSettingsDeletePassword
+        dotNet.addEventHandler clearPasswordsButton "Click" onSettingsClearPasswords
         dotNet.addEventHandler settingsForm "FormClosed" onSettingsFormClosed
         dotNet.setLifetimeControl browseRarButton #dotnet
         dotNet.setLifetimeControl groundLink #dotnet
         dotNet.setLifetimeControl maxPkgLink #dotnet
         dotNet.setLifetimeControl donateButton #dotnet
+        dotNet.setLifetimeControl deletePasswordButton #dotnet
+        dotNet.setLifetimeControl clearPasswordsButton #dotnet
 
         enableAccelerators = false
         settingsForm.Show mainForm
@@ -2295,10 +2500,23 @@ struct DropperAppManager (
         return ""
     ),
 
-    fn classifyRarExecutable executablePath = (
-        local executableName = toLower ((dotNetClass "System.IO.Path").GetFileNameWithoutExtension executablePath)
-        if (findString executableName "rar" != undefined) do return #winrar
-        return #sevenzip
+    -- Full 7-Zip and the console Rar.exe / UnRAR.exe read a password from standard input. The WinRAR
+    -- window program does not, so it is used only for archives without a password.
+    fn makeRarProvider executablePath = (
+        local pathClass = dotNetClass "System.IO.Path"
+        local fileClass = dotNetClass "System.IO.File"
+        local executableName = toLower (pathClass.GetFileNameWithoutExtension executablePath)
+        local folderPath = pathClass.GetDirectoryName executablePath
+        if (findString executableName "rar" == undefined) do (
+            if (fileClass.Exists (pathClass.Combine folderPath "7z.dll")) do return (DropperArchiveProviderData providerType:#sevenzip executablePath:executablePath displayName:"7-Zip")
+            return undefined
+        )
+        if (executableName == "rar" or executableName == "unrar") do return (DropperArchiveProviderData providerType:#rarconsole executablePath:executablePath displayName:"RAR")
+        for consoleName in #("Rar.exe", "UnRAR.exe") do (
+            local consolePath = pathClass.Combine folderPath consoleName
+            if (fileClass.Exists consolePath) do return (DropperArchiveProviderData providerType:#rarconsole executablePath:consolePath displayName:"WinRAR")
+        )
+        return (DropperArchiveProviderData providerType:#winrar executablePath:executablePath displayName:"WinRAR")
     ),
 
     fn addExistingExecutable candidateExecutables executablePath = (
@@ -2310,26 +2528,21 @@ struct DropperAppManager (
 
     fn findRarProvider = (
         local candidateExecutables = #()
-        addExistingExecutable candidateExecutables settingsData.customRarExecutable
-        addExistingExecutable candidateExecutables (getRegistryApplicationPath "WinRAR.exe")
-        addExistingExecutable candidateExecutables (getRegistryApplicationPath "UnRAR.exe")
         local environmentClass = dotNetClass "System.Environment"
         local specialFolderClass = dotNetClass "System.Environment+SpecialFolder"
         local programFilesFolder = environmentClass.GetFolderPath specialFolderClass.ProgramFiles
         local programFilesX86Folder = environmentClass.GetFolderPath specialFolderClass.ProgramFilesX86
+        addExistingExecutable candidateExecutables settingsData.customRarExecutable
+        addExistingExecutable candidateExecutables (programFilesFolder + "\\7-Zip\\7z.exe")
+        addExistingExecutable candidateExecutables (programFilesX86Folder + "\\7-Zip\\7z.exe")
+        addExistingExecutable candidateExecutables (getRegistryApplicationPath "WinRAR.exe")
+        addExistingExecutable candidateExecutables (getRegistryApplicationPath "UnRAR.exe")
         addExistingExecutable candidateExecutables (programFilesFolder + "\\WinRAR\\WinRAR.exe")
         addExistingExecutable candidateExecutables (programFilesFolder + "\\WinRAR\\UnRAR.exe")
-        addExistingExecutable candidateExecutables (programFilesFolder + "\\7-Zip\\7z.exe")
         addExistingExecutable candidateExecutables (programFilesX86Folder + "\\WinRAR\\WinRAR.exe")
-        addExistingExecutable candidateExecutables (programFilesX86Folder + "\\7-Zip\\7z.exe")
         for executablePath in candidateExecutables do (
-            local providerType = classifyRarExecutable executablePath
-            if (providerType == #sevenzip) then (
-                local libraryFilePath = (dotNetClass "System.IO.Path").Combine ((dotNetClass "System.IO.Path").GetDirectoryName executablePath) "7z.dll"
-                if ((dotNetClass "System.IO.File").Exists libraryFilePath) do return (DropperArchiveProviderData providerType:#sevenzip executablePath:executablePath displayName:"7-Zip")
-            ) else (
-                return (DropperArchiveProviderData providerType:#winrar executablePath:executablePath displayName:"WinRAR")
-            )
+            local providerData = makeRarProvider executablePath
+            if (providerData != undefined) do return providerData
         )
         return undefined
     ),
@@ -2439,41 +2652,163 @@ struct DropperAppManager (
 
     fn outputMentionsWrongPassword processResult = (
         local combinedText = toLower (processResult.outputText + "\n" + processResult.errorText)
-        return (findString combinedText "wrong password" != undefined)
+        if (findString combinedText "wrong password" != undefined) do return true
+        if (findString combinedText "password is incorrect" != undefined) do return true
+        return (findString combinedText "incorrect password" != undefined)
     ),
 
-    fn onPasswordShowChanged senderObject eventArgs = (
-        try (senderObject.Tag.UseSystemPasswordChar = not senderObject.Checked) catch()
-        return true
+    fn hasNonAsciiCharacters textContent = (
+        for charIndex in 1 to textContent.count do (
+            if ((bit.charAsInt textContent[charIndex]) > 127) do return true
+        )
+        return false
     ),
 
-    fn onPasswordTextChanged senderObject eventArgs = (
-        try (senderObject.Tag.Enabled = ((senderObject.Text as string).count > 0)) catch()
-        return true
+    -- The provider that can check a password: the bundled 7-Zip for ZIP and 7Z, and the RAR provider for RAR.
+    fn getPasswordProvider archiveFilePath = (
+        local fileExtension = toLower ((dotNetClass "System.IO.Path").GetExtension archiveFilePath)
+        if (fileExtension == ".zip" or fileExtension == ".7z") do return getBundledSevenZipProvider()
+        if (fileExtension == ".rar") do return findRarProvider()
+        return undefined
     ),
 
-    -- Returns the typed password, or undefined when the user cancels. The text is never logged or saved.
-    fn askArchivePassword archiveFileName isRetry = (
+    fn commitProbeEntry probeData entryPath entrySize isEntryEncrypted isEntryFolder smallestSize = (
+        if (entryPath == "" or not isEntryEncrypted) do return smallestSize
+        probeData.isProtected = true
+        if (isEntryFolder or entrySize <= 0) do return smallestSize
+        if (smallestSize < 0 or entrySize < smallestSize) do (
+            probeData.testEntryName = entryPath
+            return entrySize
+        )
+        return smallestSize
+    ),
+
+    -- Finds out whether an archive is protected without asking for anything: a placeholder password
+    -- is passed, so the tool never waits for input. For 7-Zip it also picks the smallest protected
+    -- file, so a password can be checked quickly without testing a large archive.
+    fn probeArchive providerData archiveFilePath = (
+        local probeData = DropperArchiveProbeData()
+        if (providerData.providerType == #winrar) do (
+            local winrarResult = runResponsiveProcess providerData.executablePath ("t -inul -p- " + quoteFilePath archiveFilePath) providerData.displayName
+            probeData.isProtected = (winrarResult.exitCode == 11)
+            return probeData
+        )
+        if (providerData.providerType == #rarconsole) do (
+            local rarResult = runResponsiveProcess providerData.executablePath ("lt -p- -idc " + quoteFilePath archiveFilePath) providerData.displayName captureOutput:true
+            if (rarResult.exitCode == 11) then (
+                probeData.isProtected = true
+                probeData.isHeaderEncrypted = true
+            ) else (
+                probeData.isProtected = (findString (toLower rarResult.outputText) "flags: encrypted" != undefined)
+            )
+            return probeData
+        )
+        local listResult = runResponsiveProcess providerData.executablePath ("l -slt -bd -y -pDropperPasswordProbe " + quoteFilePath archiveFilePath) providerData.displayName captureOutput:true
+        local separatorIndex = findString listResult.outputText "\n----------"
+        if (separatorIndex == undefined) do (
+            if (outputMentionsWrongPassword listResult) do (
+                probeData.isProtected = true
+                probeData.isHeaderEncrypted = true
+            )
+            return probeData
+        )
+        local entryText = substring listResult.outputText separatorIndex -1
+        local smallestSize = -1
+        local entryPath = ""
+        local entrySize = 0
+        local isEntryEncrypted = false
+        local isEntryFolder = false
+        for outputLine in (filterString entryText "\r\n") do (
+            if (outputLine.count > 7 and substring outputLine 1 7 == "Path = ") then (
+                smallestSize = commitProbeEntry probeData entryPath entrySize isEntryEncrypted isEntryFolder smallestSize
+                entryPath = substring outputLine 8 -1
+                entrySize = 0
+                isEntryEncrypted = false
+                isEntryFolder = false
+            ) else if (outputLine.count > 7 and substring outputLine 1 7 == "Size = ") then (
+                try (entrySize = (substring outputLine 8 -1) as float) catch (entrySize = 0)
+                if (entrySize == undefined) do entrySize = 0
+            ) else if (outputLine == "Encrypted = +") then (
+                isEntryEncrypted = true
+            ) else if (outputLine == "Folder = +") do (
+                isEntryFolder = true
+            )
+        )
+        commitProbeEntry probeData entryPath entrySize isEntryEncrypted isEntryFolder smallestSize
+        if (not probeData.isProtected and outputMentionsWrongPassword listResult) do probeData.isProtected = true
+        return probeData
+    ),
+
+    -- Returns #accepted, #wrong, #failed, #cancelled or #unsupported. The password goes only to the
+    -- tool's standard input: it never appears on a command line, in the log or in a message.
+    fn testArchivePassword providerData archiveFilePath probeData passwordText = (
+        if (providerData.providerType == #winrar) do return #unsupported
+        local testResult = undefined
+        if (providerData.providerType == #rarconsole) then (
+            testResult = runResponsiveProcess providerData.executablePath ("t -idq -y " + quoteFilePath archiveFilePath) providerData.displayName inputContent:passwordText captureOutput:true
+        ) else (
+            local testArguments = ""
+            if (probeData.isHeaderEncrypted) then (
+                testArguments = "l -slt -bd -y -sccUTF-8 " + quoteFilePath archiveFilePath
+            ) else (
+                testArguments = "t -bd -y -sccUTF-8 " + quoteFilePath archiveFilePath
+                if (probeData.testEntryName != "") do testArguments += " " + quoteProcessArgument ("-i!" + probeData.testEntryName)
+            )
+            testResult = runResponsiveProcess providerData.executablePath testArguments providerData.displayName inputContent:passwordText captureOutput:true
+            local isNothingTested = (testResult.exitCode == 0 and findString (toLower testResult.outputText) "no files to process" != undefined)
+            if (isNothingTested and not testResult.isCancelled) do (
+                testResult = runResponsiveProcess providerData.executablePath ("t -bd -y -sccUTF-8 " + quoteFilePath archiveFilePath) providerData.displayName inputContent:passwordText captureOutput:true
+            )
+        )
+        if (testResult.isCancelled) do return #cancelled
+        if (testResult.exitCode == 0) do return #accepted
+        if (providerData.providerType == #rarconsole and testResult.exitCode == 11) do return #wrong
+        if (outputMentionsWrongPassword testResult) do return #wrong
+        return #failed
+    ),
+
+    -- One window for all locked archives. Returns DropperPasswordPromptData; the typed text is never logged.
+    fn askArchivePasswords archiveNames messageText = (
+        local promptData = DropperPasswordPromptData()
+        local dialogResultClass = dotNetClass "System.Windows.Forms.DialogResult"
         local passwordForm = dotNetObject "System.Windows.Forms.Form"
-        passwordForm.Text = "Password required"
+        passwordForm.Text = "Password-protected archives"
         passwordForm.FormBorderStyle = (dotNetClass "System.Windows.Forms.FormBorderStyle").FixedToolWindow
-        passwordForm.ClientSize = dotNetObject "System.Drawing.Size" 400 178
+        passwordForm.ClientSize = dotNetObject "System.Drawing.Size" 420 296
         passwordForm.StartPosition = if (mainForm != undefined) then (dotNetClass "System.Windows.Forms.FormStartPosition").CenterParent else (dotNetClass "System.Windows.Forms.FormStartPosition").CenterScreen
         passwordForm.ShowInTaskbar = false
         passwordForm.TopMost = true
         applyFormTheme passwordForm
 
-        local messageLabel = dotNetObject "System.Windows.Forms.Label"
-        messageLabel.Location = dotNetObject "System.Drawing.Point" 14 12
-        messageLabel.Size = dotNetObject "System.Drawing.Size" 372 40
-        messageLabel.AutoEllipsis = true
-        messageLabel.ForeColor = themeTextColor()
-        messageLabel.Text = archiveFileName + " is protected with a password.\nEnter the password to extract it."
-        passwordForm.Controls.Add messageLabel
+        local headerLabel = dotNetObject "System.Windows.Forms.Label"
+        headerLabel.Location = dotNetObject "System.Drawing.Point" 14 12
+        headerLabel.Size = dotNetObject "System.Drawing.Size" 392 18
+        headerLabel.ForeColor = themeTextColor()
+        headerLabel.Text = "These archives are protected with a password:"
+        passwordForm.Controls.Add headerLabel
+
+        local archiveList = dotNetObject "System.Windows.Forms.ListBox"
+        archiveList.Location = dotNetObject "System.Drawing.Point" 14 34
+        archiveList.Size = dotNetObject "System.Drawing.Size" 392 96
+        archiveList.IntegralHeight = false
+        archiveList.SelectionMode = (dotNetClass "System.Windows.Forms.SelectionMode").MultiExtended
+        archiveList.BorderStyle = (dotNetClass "System.Windows.Forms.BorderStyle").FixedSingle
+        archiveList.BackColor = themeInputColor()
+        archiveList.ForeColor = themeTextColor()
+        for archiveName in archiveNames do archiveList.Items.Add archiveName
+        passwordForm.Controls.Add archiveList
+        if (archiveNames.count > 0) do archiveList.SelectedIndex = 0
+
+        local hintLabel = dotNetObject "System.Windows.Forms.Label"
+        hintLabel.Location = dotNetObject "System.Drawing.Point" 14 136
+        hintLabel.Size = dotNetObject "System.Drawing.Size" 392 32
+        hintLabel.ForeColor = themeMutedTextColor()
+        hintLabel.Text = "Dropper tries the password on every archive in the list. To leave archives out, select them and press Skip."
+        passwordForm.Controls.Add hintLabel
 
         local passwordBorderPanel = dotNetObject "System.Windows.Forms.Panel"
-        passwordBorderPanel.Location = dotNetObject "System.Drawing.Point" 14 58
-        passwordBorderPanel.Size = dotNetObject "System.Drawing.Size" 372 26
+        passwordBorderPanel.Location = dotNetObject "System.Drawing.Point" 14 172
+        passwordBorderPanel.Size = dotNetObject "System.Drawing.Size" 392 26
         passwordBorderPanel.BackColor = themeInputBorderColor()
         passwordForm.Controls.Add passwordBorderPanel
 
@@ -2482,170 +2817,275 @@ struct DropperAppManager (
         passwordBox.Multiline = false
         passwordBox.BorderStyle = (dotNetClass "System.Windows.Forms.BorderStyle").None
         passwordBox.Location = dotNetObject "System.Drawing.Point" 6 5
-        passwordBox.Size = dotNetObject "System.Drawing.Size" 360 18
+        passwordBox.Size = dotNetObject "System.Drawing.Size" 380 18
         passwordBox.UseSystemPasswordChar = true
         passwordBorderPanel.Controls.Add passwordBox
 
-        local retryLabel = dotNetObject "System.Windows.Forms.Label"
-        retryLabel.Location = dotNetObject "System.Drawing.Point" 14 90
-        retryLabel.Size = dotNetObject "System.Drawing.Size" 372 18
-        retryLabel.ForeColor = themeAccentColor()
-        retryLabel.Text = "Wrong password. Please try again."
-        retryLabel.Visible = isRetry
-        passwordForm.Controls.Add retryLabel
+        local messageLabel = dotNetObject "System.Windows.Forms.Label"
+        messageLabel.Location = dotNetObject "System.Drawing.Point" 14 204
+        messageLabel.Size = dotNetObject "System.Drawing.Size" 392 18
+        messageLabel.ForeColor = themeAccentColor()
+        messageLabel.Text = messageText
+        messageLabel.Visible = (messageText != "")
+        passwordForm.Controls.Add messageLabel
 
-        local showPasswordCheck = dotNetObject "System.Windows.Forms.CheckBox"
-        showPasswordCheck.Text = "Show password"
-        showPasswordCheck.Location = dotNetObject "System.Drawing.Point" 14 140
-        showPasswordCheck.Size = dotNetObject "System.Drawing.Size" 150 24
-        applyCheckBoxTheme showPasswordCheck
-        showPasswordCheck.Tag = passwordBox
-        passwordForm.Controls.Add showPasswordCheck
+        local storeLabel = dotNetObject "System.Windows.Forms.Label"
+        storeLabel.Location = dotNetObject "System.Drawing.Point" 14 226
+        storeLabel.Size = dotNetObject "System.Drawing.Size" 392 18
+        storeLabel.ForeColor = themeMutedTextColor()
+        storeLabel.Text = "A password that fits is saved on this computer, encrypted by Windows."
+        passwordForm.Controls.Add storeLabel
 
-        local extractButton = dotNetObject "System.Windows.Forms.Button"
-        extractButton.Text = "Extract"
-        extractButton.Location = dotNetObject "System.Drawing.Point" 206 138
-        extractButton.Size = dotNetObject "System.Drawing.Size" 96 28
-        extractButton.DialogResult = (dotNetClass "System.Windows.Forms.DialogResult").OK
-        extractButton.Enabled = false
-        applyButtonTheme extractButton accentButton:true
-        passwordForm.Controls.Add extractButton
-        passwordBox.Tag = extractButton
+        local openButton = dotNetObject "System.Windows.Forms.Button"
+        openButton.Text = "Open"
+        openButton.Location = dotNetObject "System.Drawing.Point" 180 256
+        openButton.Size = dotNetObject "System.Drawing.Size" 86 28
+        openButton.DialogResult = dialogResultClass.OK
+        applyButtonTheme openButton accentButton:true
+        passwordForm.Controls.Add openButton
 
-        local cancelButton = dotNetObject "System.Windows.Forms.Button"
-        cancelButton.Text = "Cancel"
-        cancelButton.Location = dotNetObject "System.Drawing.Point" 308 138
-        cancelButton.Size = dotNetObject "System.Drawing.Size" 78 28
-        cancelButton.DialogResult = (dotNetClass "System.Windows.Forms.DialogResult").Cancel
-        applyButtonTheme cancelButton
-        passwordForm.Controls.Add cancelButton
+        local skipButton = dotNetObject "System.Windows.Forms.Button"
+        skipButton.Text = "Skip"
+        skipButton.Location = dotNetObject "System.Drawing.Point" 272 256
+        skipButton.Size = dotNetObject "System.Drawing.Size" 62 28
+        skipButton.DialogResult = dialogResultClass.No
+        applyButtonTheme skipButton
+        passwordForm.Controls.Add skipButton
 
-        passwordForm.AcceptButton = extractButton
-        passwordForm.CancelButton = cancelButton
+        local skipAllButton = dotNetObject "System.Windows.Forms.Button"
+        skipAllButton.Text = "Skip all"
+        skipAllButton.Location = dotNetObject "System.Drawing.Point" 340 256
+        skipAllButton.Size = dotNetObject "System.Drawing.Size" 66 28
+        skipAllButton.DialogResult = dialogResultClass.Abort
+        applyButtonTheme skipAllButton
+        passwordForm.Controls.Add skipAllButton
+
+        passwordForm.AcceptButton = openButton
         -- Tab order puts the caret in the password field when the window opens; setting ActiveControl
         -- before the window is shown can throw in newer .NET versions.
         passwordBorderPanel.TabIndex = 0
         passwordBox.TabIndex = 0
-        showPasswordCheck.TabIndex = 1
-        extractButton.TabIndex = 2
-        cancelButton.TabIndex = 3
-        dotNet.addEventHandler passwordBox "TextChanged" onPasswordTextChanged
-        dotNet.addEventHandler showPasswordCheck "CheckedChanged" onPasswordShowChanged
-        dotNet.addEventHandler showPasswordCheck "CheckedChanged" onThemedCheckStateChanged
-        -- Keep the handler wrappers alive while .NET owns them; a collected wrapper crashes 3ds Max on the next event.
-        dotNet.setLifetimeControl passwordBox #dotnet
-        dotNet.setLifetimeControl showPasswordCheck #dotnet
+        openButton.TabIndex = 1
+        skipButton.TabIndex = 2
+        skipAllButton.TabIndex = 3
+        archiveList.TabIndex = 4
 
         local dialogResult = undefined
         try (
             if (mainForm != undefined) then (dialogResult = passwordForm.ShowDialog mainForm) else (dialogResult = passwordForm.ShowDialog())
         ) catch (dialogResult = undefined)
-        local passwordText = undefined
-        if (dialogResult == (dotNetClass "System.Windows.Forms.DialogResult").OK) do passwordText = passwordBox.Text as string
-        try (dotNet.removeAllEventHandlers passwordBox) catch()
-        try (dotNet.removeAllEventHandlers showPasswordCheck) catch()
+        if (dialogResult == undefined) then (
+            promptData.action = #failed
+        ) else if (dialogResult == dialogResultClass.OK) then (
+            promptData.action = #try
+            promptData.passwordText = passwordBox.Text as string
+        ) else if (dialogResult == dialogResultClass.No) then (
+            promptData.action = #skip
+            for selectionIndex in 1 to archiveList.SelectedIndices.Count do append promptData.selectedIndices (archiveList.SelectedIndices.Item[selectionIndex - 1] + 1)
+        ) else (
+            promptData.action = #skipAll
+        )
         try (passwordBox.Text = "") catch()
         try (passwordForm.Dispose()) catch()
-        if (passwordText == "") do passwordText = undefined
-        return passwordText
+        return promptData
     ),
 
-    -- True when the archive needs a password. A placeholder password is passed so the tool never prompts.
-    fn archiveNeedsPassword providerData archiveFilePath = (
-        if (providerData.providerType == #winrar) then (
-            local winrarResult = runResponsiveProcess providerData.executablePath ("t -inul -p- " + quoteFilePath archiveFilePath) providerData.displayName
-            return (winrarResult.exitCode == 11)
+    fn getPendingArchives passwordSession = (
+        local pendingArchives = #()
+        for protectedArchive in passwordSession.protectedArchives do (
+            if (protectedArchive.state == #pending) do append pendingArchives protectedArchive
         )
-        local listResult = runResponsiveProcess providerData.executablePath ("l -slt -bd -y -pDropperPasswordProbe " + quoteFilePath archiveFilePath) providerData.displayName captureOutput:true
-        if (findString listResult.outputText "Encrypted = +" != undefined) do return true
-        return (outputMentionsWrongPassword listResult)
+        return pendingArchives
     ),
 
-    -- Returns #accepted, #wrong, #failed or #cancelled.
-    fn testArchive providerData archiveFilePath passwordText = (
-        if (providerData.providerType == #winrar) then (
-            local passwordSwitch = if (passwordText == undefined) then "-p-" else quoteProcessArgument ("-p" + passwordText)
-            local winrarResult = runResponsiveProcess providerData.executablePath ("t -inul " + passwordSwitch + " " + quoteFilePath archiveFilePath) providerData.displayName
-            if (winrarResult.isCancelled) do return #cancelled
-            if (winrarResult.exitCode == 0) do return #accepted
-            if (winrarResult.exitCode == 11) do return #wrong
-            return #failed
+    fn addFittingPassword passwordSession passwordText = (
+        for fittingPassword in passwordSession.fittingPasswords do (
+            if (isSamePassword fittingPassword passwordText) do return false
         )
-        local testArguments = "t -bd -y "
-        if (passwordText != undefined) do testArguments += "-sccUTF-8 "
-        local testResult = runResponsiveProcess providerData.executablePath (testArguments + quoteFilePath archiveFilePath) providerData.displayName inputContent:passwordText captureOutput:true
-        if (testResult.isCancelled) do return #cancelled
-        if (testResult.exitCode == 0) do return #accepted
-        if (outputMentionsWrongPassword testResult) do return #wrong
-        return #failed
+        append passwordSession.fittingPasswords passwordText
+        return true
     ),
 
-    -- Tests the archive and, when it is protected, asks for the password until it is right or the user cancels.
-    fn unlockArchive archiveTask providerData stagedArchivePath passwordSession = (
-        local unlockData = DropperArchiveUnlockData()
-        local archiveFileName = (dotNetClass "System.IO.Path").GetFileName archiveTask.sourceFilePath
-        setStatus ("Checking " + providerData.displayName)
-        local needsPassword = archiveNeedsPassword providerData stagedArchivePath
-        if (isCancelRequested) do (
-            unlockData.state = #cancelled
-            return unlockData
-        )
-        if (not needsPassword) do (
-            local openState = testArchive providerData stagedArchivePath undefined
-            if (openState == #accepted) do (
-                unlockData.state = #open
-                return unlockData
-            )
-            if (openState != #wrong) do (
-                unlockData.state = openState
-                return unlockData
-            )
-        )
-        addLog ("Password-protected archive: " + archiveFileName)
-        if (passwordSession.lastPassword != undefined) do (
-            setStatus ("Trying the previous password for " + archiveFileName)
-            if ((testArchive providerData stagedArchivePath passwordSession.lastPassword) == #accepted) do (
-                unlockData.state = #accepted
-                unlockData.passwordText = passwordSession.lastPassword
-                return unlockData
-            )
-        )
-        local isRetry = false
-        local isFinished = false
-        while (not isFinished) do (
-            setStatus ("Waiting for the password for " + archiveFileName)
-            local passwordText = undefined
-            local isDialogShown = true
-            try (passwordText = askArchivePassword archiveFileName isRetry) catch (
-                isDialogShown = false
-                passwordText = undefined
-            )
-            if (not isDialogShown) then (
-                addLog ("Could not show the password window for: " + archiveFileName) severityLevel:3
-                unlockData.state = #cancelled
-                isFinished = true
-            ) else if (passwordText == undefined) then (
-                unlockData.state = #userCancelled
-                isFinished = true
-            ) else (
-                setStatus ("Checking the password for " + archiveFileName)
-                local passwordState = testArchive providerData stagedArchivePath passwordText
-                if (passwordState == #accepted) then (
-                    unlockData.state = #accepted
-                    unlockData.passwordText = passwordText
-                    passwordSession.lastPassword = passwordText
-                    isFinished = true
-                ) else if (passwordState == #wrong) then (
-                    addLog ("Wrong password for: " + archiveFileName) severityLevel:2
-                    isRetry = true
-                ) else (
-                    unlockData.state = passwordState
-                    isFinished = true
+    fn skipProtectedArchive passwordSession protectedArchive = (
+        protectedArchive.state = #skipped
+        protectedArchive.passwordText = undefined
+        append passwordSession.skippedArchiveNames protectedArchive.fileName
+        addLog ("Skipped password-protected archive: " + protectedArchive.fileName) severityLevel:2
+        return true
+    ),
+
+    -- Tries one password on every archive that is still locked. Returns the names it opened.
+    fn tryPasswordOnPending passwordSession passwordText = (
+        local openedNames = #()
+        for protectedArchive in passwordSession.protectedArchives while (not isCancelRequested) do (
+            if (protectedArchive.state == #pending) do (
+                setStatus ("Checking the password for " + protectedArchive.fileName)
+                local passwordState = testArchivePassword protectedArchive.providerData protectedArchive.archiveFilePath protectedArchive.probeData passwordText
+                if (passwordState == #accepted) do (
+                    protectedArchive.state = #unlocked
+                    protectedArchive.passwordText = passwordText
+                    append openedNames protectedArchive.fileName
+                    addLog ("Password accepted for: " + protectedArchive.fileName) severityLevel:1
                 )
             )
-            passwordText = undefined
         )
-        return unlockData
+        if (openedNames.count > 0) do addFittingPassword passwordSession passwordText
+        return openedNames
+    ),
+
+    -- Before anything is extracted: finds the protected archives among the dropped files.
+    fn scanProtectedArchives sourceFilePaths passwordSession = (
+        local pathClass = dotNetClass "System.IO.Path"
+        for sourceFilePath in sourceFilePaths while (not isCancelRequested) do (
+            if ((dotNetClass "System.IO.File").Exists sourceFilePath and isArchiveExtension (toLower (pathClass.GetExtension sourceFilePath))) do (
+                local providerData = getPasswordProvider sourceFilePath
+                if (providerData != undefined) do (
+                    local fileName = pathClass.GetFileName sourceFilePath
+                    setStatus ("Checking " + fileName)
+                    local probeData = probeArchive providerData sourceFilePath
+                    if (probeData.isProtected) do (
+                        append passwordSession.protectedArchives (DropperProtectedArchiveData archiveFilePath:sourceFilePath fileName:fileName providerData:providerData probeData:probeData)
+                    )
+                )
+            )
+        )
+        return passwordSession.protectedArchives.count
+    ),
+
+    -- Saved passwords are tried silently first. Whatever is still locked is shown once, in one window,
+    -- and each typed password is tried on all of those archives at once.
+    fn unlockProtectedArchives passwordSession = (
+        local pendingArchives = getPendingArchives passwordSession
+        if (pendingArchives.count == 0) do return true
+        addLog ("Password-protected archives: " + (pendingArchives.count as string))
+        for protectedArchive in pendingArchives do (
+            if (protectedArchive.providerData.providerType == #winrar) do (
+                addLog ("Install 7-Zip (7-zip.org) to open password-protected RAR archives: " + protectedArchive.fileName) severityLevel:2
+                skipProtectedArchive passwordSession protectedArchive
+            )
+        )
+
+        local savedPasswords = loadSavedPasswords()
+        for savedPassword in savedPasswords while ((getPendingArchives passwordSession).count > 0 and not isCancelRequested) do (
+            local openedNames = tryPasswordOnPending passwordSession savedPassword.passwordText
+            if (openedNames.count > 0) do rememberPassword savedPassword.passwordText openedNames[1]
+        )
+        for savedPassword in savedPasswords do savedPassword.passwordText = ""
+        savedPasswords = #()
+
+        local messageText = ""
+        local isPromptFinished = false
+        while (not isPromptFinished and not isCancelRequested) do (
+            pendingArchives = getPendingArchives passwordSession
+            if (pendingArchives.count == 0) then (
+                isPromptFinished = true
+            ) else (
+                local archiveNames = for protectedArchive in pendingArchives collect protectedArchive.fileName
+                setStatus "Waiting for an archive password"
+                local promptData = askArchivePasswords archiveNames messageText
+                messageText = ""
+                case promptData.action of (
+                    #try: (
+                        if (promptData.passwordText == undefined or promptData.passwordText == "") then (
+                            messageText = "Enter a password first."
+                        ) else (
+                            local openedNames = tryPasswordOnPending passwordSession promptData.passwordText
+                            if (openedNames.count > 0) then (
+                                rememberPassword promptData.passwordText openedNames[1]
+                                messageText = "The password opened " + (openedNames.count as string) + " archive(s). Some are still locked."
+                            ) else (
+                                addLog "Wrong password: it did not open any of the archives." severityLevel:2
+                                messageText = "Wrong password. It did not open any of these archives."
+                                local hasRarConsole = false
+                                for protectedArchive in pendingArchives do (
+                                    if (protectedArchive.providerData.providerType == #rarconsole) do hasRarConsole = true
+                                )
+                                if (hasRarConsole and hasNonAsciiCharacters promptData.passwordText) do (
+                                    addLog "WinRAR takes only English letters, digits and symbols from Dropper. Install 7-Zip (7-zip.org) for other RAR passwords." severityLevel:2
+                                )
+                            )
+                        )
+                    )
+                    #skip: (
+                        if (promptData.selectedIndices.count == 0) then (
+                            messageText = "Select the archives to skip."
+                        ) else (
+                            for selectedIndex in promptData.selectedIndices do skipProtectedArchive passwordSession pendingArchives[selectedIndex]
+                        )
+                    )
+                    #failed: (
+                        addLog "Could not show the password window." severityLevel:3
+                        for protectedArchive in pendingArchives do skipProtectedArchive passwordSession protectedArchive
+                    )
+                    default: (
+                        for protectedArchive in pendingArchives do skipProtectedArchive passwordSession protectedArchive
+                    )
+                )
+                promptData.passwordText = undefined
+            )
+        )
+        return true
+    ),
+
+    fn findProtectedArchive passwordSession archiveFilePath = (
+        local archivePathLower = toLower archiveFilePath
+        for protectedArchive in passwordSession.protectedArchives do (
+            if (toLower protectedArchive.archiveFilePath == archivePathLower) do return protectedArchive
+        )
+        return undefined
+    ),
+
+    -- An archive found inside another one: try the passwords that fit in this drop and the saved ones.
+    -- No window is shown in the middle of the work; when nothing fits, the archive is skipped and counted.
+    fn checkNestedArchive archiveFilePath passwordSession = (
+        local providerData = getPasswordProvider archiveFilePath
+        if (providerData == undefined) do return undefined
+        local probeData = probeArchive providerData archiveFilePath
+        if (not probeData.isProtected) do return undefined
+        local fileName = (dotNetClass "System.IO.Path").GetFileName archiveFilePath
+        local protectedArchive = DropperProtectedArchiveData archiveFilePath:archiveFilePath fileName:fileName providerData:providerData probeData:probeData
+        append passwordSession.protectedArchives protectedArchive
+        addLog ("Password-protected archive inside an archive: " + fileName)
+        if (providerData.providerType != #winrar) do (
+            local candidatePasswords = for fittingPassword in passwordSession.fittingPasswords collect fittingPassword
+            for savedPassword in loadSavedPasswords() do (
+                local isKnown = false
+                for candidatePassword in candidatePasswords do (
+                    if (isSamePassword candidatePassword savedPassword.passwordText) do isKnown = true
+                )
+                if (not isKnown) do append candidatePasswords savedPassword.passwordText
+            )
+            setStatus ("Checking the password for " + fileName)
+            for candidatePassword in candidatePasswords while (protectedArchive.state == #pending and not isCancelRequested) do (
+                if ((testArchivePassword providerData archiveFilePath probeData candidatePassword) == #accepted) do (
+                    protectedArchive.state = #unlocked
+                    protectedArchive.passwordText = candidatePassword
+                    addFittingPassword passwordSession candidatePassword
+                    rememberPassword candidatePassword fileName
+                    addLog ("Password accepted for: " + fileName) severityLevel:1
+                )
+            )
+            candidatePasswords = #()
+        )
+        if (protectedArchive.state == #pending and not isCancelRequested) do skipProtectedArchive passwordSession protectedArchive
+        return protectedArchive
+    ),
+
+    fn clearPasswordSession passwordSession = (
+        if (passwordSession == undefined) do return false
+        for protectedArchive in passwordSession.protectedArchives do protectedArchive.passwordText = undefined
+        passwordSession.fittingPasswords = #()
+        return true
+    ),
+
+    -- Error text can quote values, so any password of this drop is masked before it reaches the log.
+    fn getMaskedExceptionText = (
+        local exceptionText = getCurrentException() as string
+        if (dropPasswordSession == undefined) do return exceptionText
+        for fittingPassword in dropPasswordSession.fittingPasswords do (
+            if (fittingPassword != "") do exceptionText = substituteString exceptionText fittingPassword "***"
+        )
+        return exceptionText
     ),
 
     fn copyStagedOutput stagedOutputPath targetFolderPath = (
@@ -2663,7 +3103,8 @@ struct DropperAppManager (
         return true
     ),
 
-    fn extractWithExternalProvider archiveTask providerData passwordSession = (
+    -- passwordText is undefined for an archive without a password. It goes only to standard input.
+    fn extractWithExternalProvider archiveTask providerData passwordText = (
         local stagingFolderPath = (dotNetClass "System.IO.Path").Combine ((dotNetClass "System.IO.Path").GetTempPath()) ("DropperStaging_" + createGuidString())
         local stagedOutputPath = (dotNetClass "System.IO.Path").Combine stagingFolderPath "out"
         (dotNetClass "System.IO.Directory").CreateDirectory stagedOutputPath
@@ -2674,36 +3115,31 @@ struct DropperAppManager (
             return false
         )
         local archiveFileName = (dotNetClass "System.IO.Path").GetFileName archiveTask.sourceFilePath
-        local unlockData = unlockArchive archiveTask providerData stagedArchivePath passwordSession
-        if (unlockData.state == #userCancelled) do (
-            addLog ("Password entry was cancelled. Skipped: " + archiveFileName) severityLevel:2
-            archiveTask.isSkippedByUser = true
-            cleanupStagingFolder stagingFolderPath
-            return false
-        )
-        if (unlockData.state != #open and unlockData.state != #accepted) do (
-            if (unlockData.state != #cancelled) do addLog (providerData.displayName + " cannot read: " + archiveTask.sourceFilePath) severityLevel:3
-            cleanupStagingFolder stagingFolderPath
-            return false
-        )
-        local passwordText = unlockData.passwordText
-        unlockData.passwordText = undefined
         local extractArguments = ""
+        local stdinPassword = undefined
         if (providerData.providerType == #sevenzip) then (
             extractArguments = "x -bd -y "
             if (passwordText != undefined) do extractArguments += "-sccUTF-8 "
             extractArguments += quoteFilePath stagedArchivePath + " -o" + quoteFilePath stagedOutputPath
+            stdinPassword = passwordText
+        ) else if (providerData.providerType == #rarconsole) then (
+            extractArguments = "x -idq -y "
+            if (passwordText == undefined) do extractArguments += "-p- "
+            extractArguments += quoteFilePath stagedArchivePath + " " + quoteFilePath (normalizeFolderPath stagedOutputPath)
+            stdinPassword = passwordText
         ) else (
-            -- WinRAR has no standard-input password option, so its password goes in the switch it runs with; it is never logged.
-            local passwordSwitch = if (passwordText == undefined) then "-p-" else quoteProcessArgument ("-p" + passwordText)
-            extractArguments = "x -y -inul " + passwordSwitch + " " + quoteFilePath stagedArchivePath + " " + quoteFilePath (normalizeFolderPath stagedOutputPath)
+            -- The WinRAR window program is used only without a password; it never gets one.
+            if (passwordText != undefined) do (
+                addLog ("Install 7-Zip (7-zip.org) to open password-protected RAR archives: " + archiveFileName) severityLevel:2
+                cleanupStagingFolder stagingFolderPath
+                return false
+            )
+            extractArguments = "x -y -inul -p- " + quoteFilePath stagedArchivePath + " " + quoteFilePath (normalizeFolderPath stagedOutputPath)
         )
-        setStatus ("Extracting " + archiveFileName)
-        local stdinPassword = if (providerData.providerType == #sevenzip) then passwordText else undefined
-        local extractResult = runResponsiveProcess providerData.executablePath extractArguments providerData.displayName inputContent:stdinPassword
         passwordText = undefined
+        setStatus ("Extracting " + archiveFileName)
+        local extractResult = runResponsiveProcess providerData.executablePath extractArguments providerData.displayName inputContent:stdinPassword
         stdinPassword = undefined
-        extractArguments = ""
         if (extractResult.exitCode != 0) do (
             if (not extractResult.isCancelled) do addLog (providerData.displayName + " could not extract: " + archiveTask.sourceFilePath) severityLevel:3
             cleanupStagingFolder stagingFolderPath
@@ -2759,29 +3195,33 @@ struct DropperAppManager (
     ),
 
     fn extractArchiveTask archiveTask passwordSession = (
+        local protectedArchive = findProtectedArchive passwordSession archiveTask.sourceFilePath
+        if (protectedArchive == undefined and not archiveTask.isTopLevel) do protectedArchive = checkNestedArchive archiveTask.sourceFilePath passwordSession
+        if (protectedArchive != undefined) do (
+            if (protectedArchive.state != #unlocked) do (
+                archiveTask.isSkippedByUser = true
+                return false
+            )
+            return extractWithExternalProvider archiveTask protectedArchive.providerData protectedArchive.passwordText
+        )
         local providerData = getArchiveProvider archiveTask.sourceFilePath
         if (providerData == undefined) do (
             local fileExtension = toLower ((dotNetClass "System.IO.Path").GetExtension archiveTask.sourceFilePath)
             if (fileExtension == ".rar") then (
-                addLog "No RAR-compatible WinRAR or full 7-Zip installation was found." severityLevel:3
+                addLog "No RAR-compatible 7-Zip or WinRAR installation was found." severityLevel:3
             ) else (
                 addLog ("Required archive provider is missing: " + archiveTask.sourceFilePath) severityLevel:3
             )
             return false
         )
         if (providerData.providerType == #dotnetzip) then (
-            -- Windows ZIP cannot open encrypted entries, so protected ZIP files go through the bundled 7-Zip.
-            local bundledProvider = getBundledSevenZipProvider()
-            if (bundledProvider != undefined) then (
-                setStatus ("Checking " + (dotNetClass "System.IO.Path").GetFileName archiveTask.sourceFilePath)
-                if (archiveNeedsPassword bundledProvider archiveTask.sourceFilePath) do return extractWithExternalProvider archiveTask bundledProvider passwordSession
-            ) else (
+            if (getBundledSevenZipProvider() == undefined) do (
                 addLog "The bundled 7-Zip is missing; password-protected ZIP files cannot be opened. Reinstall Dropper to restore it." severityLevel:2
             )
             setStatus ("Extracting " + (dotNetClass "System.IO.Path").GetFileName archiveTask.sourceFilePath)
             return extractZipArchive archiveTask
         )
-        return extractWithExternalProvider archiveTask providerData passwordSession
+        return extractWithExternalProvider archiveTask providerData undefined
     ),
 
     fn queueNestedArchives archiveTasks completedTask = (
@@ -2799,7 +3239,8 @@ struct DropperAppManager (
 
     fn extractArchiveTree archiveFilePath extractionRoot = (
         local archiveTasks = #(DropperArchiveTaskData sourceFilePath:archiveFilePath targetFolderPath:extractionRoot depth:0 isTopLevel:true)
-        local passwordSession = DropperPasswordSessionData()
+        local passwordSession = dropPasswordSession
+        if (passwordSession == undefined) do passwordSession = DropperPasswordSessionData()
         local isTreeExtracted = true
         local taskIndex = 1
         while (taskIndex <= archiveTasks.count and not isCancelRequested and isTreeExtracted) do (
@@ -2809,12 +3250,13 @@ struct DropperAppManager (
             if (isSuccessful) then (
                 addLog ("Extracted: " + archiveTask.sourceFilePath) severityLevel:1
                 archiveTasks = queueNestedArchives archiveTasks archiveTask
-            ) else if (archiveTask.isTopLevel) do (
+            ) else if (archiveTask.isTopLevel) then (
                 if (archiveTask.isSkippedByUser) do isCurrentItemSkipped = true
                 isTreeExtracted = false
+            ) else (
+                removeEmptyFolder archiveTask.targetFolderPath
             )
         )
-        passwordSession.lastPassword = undefined
         return (isTreeExtracted and not isCancelRequested)
     ),
 
@@ -2836,6 +3278,13 @@ struct DropperAppManager (
     fn processArchiveFile archiveFilePath placementData:undefined = (
         local extractionRoot = ""
         local isNewExtractionFolder = false
+        if (dropPasswordSession != undefined) do (
+            local protectedArchive = findProtectedArchive dropPasswordSession archiveFilePath
+            if (protectedArchive != undefined and protectedArchive.state != #unlocked) do (
+                isCurrentItemSkipped = true
+                return false
+            )
+        )
         try (
             isNewExtractionFolder = not (dotNetClass "System.IO.Directory").Exists (getExtractionRootPath archiveFilePath)
             extractionRoot = getExtractionRoot archiveFilePath
@@ -2928,6 +3377,15 @@ struct DropperAppManager (
         local failedCount = 0
         local skippedCount = 0
 
+        -- Protected archives are found and unlocked before anything is extracted, so at most one
+        -- password window appears, at the start.
+        dropPasswordSession = DropperPasswordSessionData()
+        try (
+            if ((scanProtectedArchives sourceFilePaths dropPasswordSession) > 0) do unlockProtectedArchives dropPasswordSession
+        ) catch (
+            addLog "The archive password check failed." severityLevel:3
+        )
+
         for sourceFilePath in sourceFilePaths while (not isCancelRequested) do (
             if ((dotNetClass "System.IO.Directory").Exists sourceFilePath) then (
                 local isFolderSuccessful = false
@@ -2957,7 +3415,7 @@ struct DropperAppManager (
                         addLog ("Unsupported file: " + sourceFilePath) severityLevel:2
                     )
                 ) catch (
-                    addLog ("Processing failed: " + sourceFilePath + " | " + (getCurrentException() as string)) severityLevel:3
+                    addLog ("Processing failed: " + sourceFilePath + " | " + getMaskedExceptionText()) severityLevel:3
                     isSuccessful = false
                 )
                 if (not isDeferredImage) do (
@@ -2976,6 +3434,17 @@ struct DropperAppManager (
             if (createImagePlanes imageFilePaths placementData:placementData) then successfulCount += imageFilePaths.count else failedCount += imageFilePaths.count
         )
 
+        local skippedPasswordNames = dropPasswordSession.skippedArchiveNames
+        clearPasswordSession dropPasswordSession
+        dropPasswordSession = undefined
+        local skippedPasswordContent = ""
+        if (skippedPasswordNames.count > 0) do (
+            skippedPasswordContent = "Skipped password-protected archives: " + (skippedPasswordNames.count as string)
+            local namesContent = ""
+            for nameIndex in 1 to skippedPasswordNames.count do namesContent += (if nameIndex > 1 then ", " else "") + skippedPasswordNames[nameIndex]
+            addLog (skippedPasswordContent + " (" + namesContent + ")") severityLevel:2
+        )
+
         if (isCancelRequested) then (
             addLog "Processing was cancelled." severityLevel:2
             setStatus "Cancelled"
@@ -2991,6 +3460,7 @@ struct DropperAppManager (
             addLog ("Completed: " + (successfulCount as string) + " successful") severityLevel:1
             showRandomStatusPromotion prefixContent:"Done! "
         )
+        if (skippedPasswordContent != "" and not isCancelRequested) do setStatus ("Done. " + skippedPasswordContent)
         isBusy = false
         return (failedCount == 0 and not isCancelRequested)
     ),
