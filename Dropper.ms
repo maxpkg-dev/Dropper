@@ -42,13 +42,31 @@ struct DropperArchiveTaskData (
     sourceFilePath,
     targetFolderPath,
     depth = 0,
-    isTopLevel = false
+    isTopLevel = false,
+    isSkippedByUser = false
 )
 
 struct DropperArchiveProviderData (
     providerType,
     executablePath,
     displayName
+)
+
+struct DropperProcessResultData (
+    exitCode = -1,
+    outputText = "",
+    errorText = "",
+    isCancelled = false
+)
+
+-- Lives only for one drop. The password is kept in memory to try it on nested archives and is never written anywhere.
+struct DropperPasswordSessionData (
+    lastPassword = undefined
+)
+
+struct DropperArchiveUnlockData (
+    state = #failed,
+    passwordText = undefined
 )
 
 struct DropperPlacementData (
@@ -441,6 +459,7 @@ struct DropperAppManager (
     errorCount = 0,
     isBusy = false,
     isCancelRequested = false,
+    isCurrentItemSkipped = false,
     isClosing = false,
 
     fn normalizeFolderPath folderPath = (
@@ -1272,7 +1291,7 @@ struct DropperAppManager (
         helpTextBox.ScrollBars = (dotNetClass "System.Windows.Forms.RichTextBoxScrollBars").Vertical
         helpTextBox.DetectUrls = false
         helpTextBox.TabStop = false
-        helpTextBox.Rtf = "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Segoe UI;}}\\fs18 \\b Drag and drop files into Dropper\\b0\\par \\par \\b Archives (.zip, .rar, .7z)\\b0\\par \\tab - Unpacks the archive into a folder.\\par \\tab - Finds a suitable 3D model inside.\\par \\tab - Imports the model into the current scene.\\par \\tab - Relinks textures when possible.\\par \\par \\b 3D models (.max, .fbx, .obj and others)\\b0\\par \\tab - Imports or merges the model.\\par \\tab - Places imported objects on the floor.\\par \\tab - Handles duplicate names safely.\\par \\tab - Reconnects nearby texture files.\\par \\par \\b Reference images\\b0\\par \\tab - Creates one image plane for each picture.\\par \\tab - Keeps the original image proportions.\\par \\tab - Places the pictures next to each other.\\par}"
+        helpTextBox.Rtf = "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Segoe UI;}}\\fs18 \\b Drag and drop files or folders into Dropper\\b0\\par \\par \\b Archives (.zip, .rar, .7z)\\b0\\par \\tab - Unpacks the archive into a folder.\\par \\tab - Finds a suitable 3D model inside.\\par \\tab - Imports the model into the current scene.\\par \\tab - Relinks textures when possible.\\par \\tab - Asks for the password of a protected archive.\\par \\par \\b Folders\\b0\\par \\tab - Finds a suitable 3D model in the folder.\\par \\tab - Imports it and relinks textures from the folder.\\par \\tab - Leaves the folder and its files unchanged.\\par \\par \\b 3D models (.max, .fbx, .obj and others)\\b0\\par \\tab - Imports or merges the model.\\par \\tab - Places imported objects on the floor.\\par \\tab - Handles duplicate names safely.\\par \\tab - Reconnects nearby texture files.\\par \\par \\b Reference images\\b0\\par \\tab - Creates one image plane for each picture.\\par \\tab - Keeps the original image proportions.\\par \\tab - Places the pictures next to each other.\\par}"
         helpTextBox.SelectAll()
         helpTextBox.SelectionColor = themeTextColor()
         helpTextBox.Select 0 0
@@ -1647,11 +1666,35 @@ struct DropperAppManager (
         return (bitmapInfoData != undefined)
     ),
 
+    fn isReparsePointFolder folderPath = (
+        local attributeNumber = 0
+        try (attributeNumber = ((dotNetClass "System.IO.File").GetAttributes folderPath).value__) catch (return true)
+        return ((bit.and attributeNumber 1024) != 0)
+    ),
+
+    -- Walks a folder tree without following junctions and skips subfolders that cannot be read,
+    -- so a dropped user folder never stops the search with an access error.
+    fn collectFilesSafely rootFolderPath searchPattern = (
+        local foundFilePaths = #()
+        local directoryClass = dotNetClass "System.IO.Directory"
+        local pendingFolders = #(rootFolderPath)
+        while (pendingFolders.count > 0) do (
+            local currentFolderPath = pendingFolders[pendingFolders.count]
+            deleteItem pendingFolders pendingFolders.count
+            try (join foundFilePaths (directoryClass.GetFiles currentFolderPath searchPattern)) catch()
+            local childFolderPaths = #()
+            try (childFolderPaths = directoryClass.GetDirectories currentFolderPath) catch (childFolderPaths = #())
+            for childFolderPath in childFolderPaths where (not isReparsePointFolder childFolderPath) do append pendingFolders childFolderPath
+        )
+        return foundFilePaths
+    ),
+
     fn findFilesByExtensions rootFolderPath extensionArray = (
         local foundFilePaths = #()
-        local searchOption = (dotNetClass "System.IO.SearchOption").AllDirectories
         for fileExtension in extensionArray do (
-            join foundFilePaths ((dotNetClass "System.IO.Directory").GetFiles rootFolderPath ("*" + fileExtension) searchOption)
+            local matchedFilePaths = collectFilesSafely rootFolderPath ("*" + fileExtension)
+            -- .NET also matches longer extensions for 3-letter patterns (*.max finds *.max_bak); keep exact ones only.
+            for matchedFilePath in matchedFilePaths where (toLower ((dotNetClass "System.IO.Path").GetExtension matchedFilePath)) == fileExtension do append foundFilePaths matchedFilePath
         )
         qsort foundFilePaths compareFilePaths
         return foundFilePaths
@@ -1915,7 +1958,14 @@ struct DropperAppManager (
     ),
 
     fn makeUniqueLayerName sourceFilePath = (
-        local baseLayerName = "DROP_" + (dotNetClass "System.IO.Path").GetFileNameWithoutExtension sourceFilePath
+        local sourceName = ""
+        if ((dotNetClass "System.IO.Directory").Exists sourceFilePath) then (
+            local trimmedFolderPath = trimRight (substituteString (sourceFilePath as string) "/" "\\") "\\"
+            sourceName = (dotNetClass "System.IO.Path").GetFileName trimmedFolderPath
+        ) else (
+            sourceName = (dotNetClass "System.IO.Path").GetFileNameWithoutExtension sourceFilePath
+        )
+        local baseLayerName = "DROP_" + sourceName
         baseLayerName = substituteString (substituteString baseLayerName ":" "_") "/" "_"
         local candidateLayerName = baseLayerName
         local suffixNumber = 2
@@ -2027,7 +2077,7 @@ struct DropperAppManager (
     fn relinkTextures sceneNodeArray searchFolderPath = (
         local relinkData = DropperRelinkResultData()
         if (sceneNodeArray.count == 0 or searchFolderPath == "" or not (dotNetClass "System.IO.Directory").Exists searchFolderPath) do return relinkData
-        local indexedFilePaths = (dotNetClass "System.IO.Directory").GetFiles searchFolderPath "*" ((dotNetClass "System.IO.SearchOption").AllDirectories)
+        local indexedFilePaths = collectFilesSafely searchFolderPath "*"
         local textureMaps = getTextureMapsForNodes sceneNodeArray
         for textureMap in textureMaps do (
             local originalFilePath = ""
@@ -2204,16 +2254,31 @@ struct DropperAppManager (
         return normalizeFolderPath extractionFolderPath
     ),
 
-    fn getExtractionRoot archiveFilePath = (
-        local baseFolderPath = ""
-        if (settingsData.extractNextToArchive) then (
-            baseFolderPath = (dotNetClass "System.IO.Path").GetDirectoryName archiveFilePath
-        ) else (
-            baseFolderPath = settingsData.customExtractFolder
-            if (baseFolderPath == "") do throw "The custom extraction folder is empty."
-        )
+    fn getExtractionBaseFolder archiveFilePath = (
+        if (settingsData.extractNextToArchive) do return ((dotNetClass "System.IO.Path").GetDirectoryName archiveFilePath)
+        if (settingsData.customExtractFolder == "") do throw "The custom extraction folder is empty."
+        return settingsData.customExtractFolder
+    ),
+
+    fn getExtractionRootPath archiveFilePath = (
         local archiveFolderName = (dotNetClass "System.IO.Path").GetFileNameWithoutExtension archiveFilePath
-        return getOrCreateExtractionFolder baseFolderPath archiveFolderName
+        return normalizeFolderPath ((normalizeFolderPath (getExtractionBaseFolder archiveFilePath)) + archiveFolderName)
+    ),
+
+    fn getExtractionRoot archiveFilePath = (
+        local archiveFolderName = (dotNetClass "System.IO.Path").GetFileNameWithoutExtension archiveFilePath
+        return getOrCreateExtractionFolder (getExtractionBaseFolder archiveFilePath) archiveFolderName
+    ),
+
+    fn removeEmptyFolder folderPath = (
+        try (
+            local directoryClass = dotNetClass "System.IO.Directory"
+            if (not directoryClass.Exists folderPath) do return false
+            if ((directoryClass.GetFileSystemEntries folderPath).count > 0) do return false
+            directoryClass.Delete folderPath false
+            return true
+        ) catch()
+        return false
     ),
 
     fn getRegistryApplicationPath executableFileName = (
@@ -2269,14 +2334,16 @@ struct DropperAppManager (
         return undefined
     ),
 
+    fn getBundledSevenZipProvider = (
+        local bundledExecutablePath = scriptFolderPath + "bin\\7za.exe"
+        if ((dotNetClass "System.IO.File").Exists bundledExecutablePath) do return (DropperArchiveProviderData providerType:#sevenzip executablePath:bundledExecutablePath displayName:"Bundled 7-Zip")
+        return undefined
+    ),
+
     fn getArchiveProvider archiveFilePath = (
         local fileExtension = toLower ((dotNetClass "System.IO.Path").GetExtension archiveFilePath)
         if (fileExtension == ".zip") do return (DropperArchiveProviderData providerType:#dotnetzip executablePath:"" displayName:"Windows ZIP")
-        if (fileExtension == ".7z") do (
-            local bundledExecutablePath = scriptFolderPath + "bin\\7za.exe"
-            if ((dotNetClass "System.IO.File").Exists bundledExecutablePath) do return (DropperArchiveProviderData providerType:#sevenzip executablePath:bundledExecutablePath displayName:"Bundled 7-Zip")
-            return undefined
-        )
+        if (fileExtension == ".7z") do return getBundledSevenZipProvider()
         if (fileExtension == ".rar") do return findRarProvider()
         return undefined
     ),
@@ -2292,26 +2359,293 @@ struct DropperAppManager (
         return true
     ),
 
-    fn runResponsiveProcess executablePath argumentContent displayName = (
+    -- inputContent is written to the tool's standard input (used for archive passwords, so they never
+    -- appear on a command line). Standard input is always closed, so a tool can never wait for a prompt.
+    fn runResponsiveProcess executablePath argumentContent displayName inputContent:undefined captureOutput:false = (
+        local processResult = DropperProcessResultData()
         local processInfo = dotNetObject "System.Diagnostics.ProcessStartInfo"
         processInfo.FileName = executablePath
         processInfo.Arguments = argumentContent
         processInfo.UseShellExecute = false
         processInfo.CreateNoWindow = true
+        processInfo.RedirectStandardInput = true
+        if (captureOutput) do (
+            processInfo.RedirectStandardOutput = true
+            processInfo.RedirectStandardError = true
+        )
         local processObject = undefined
         try (processObject = (dotNetClass "System.Diagnostics.Process").Start processInfo) catch (
-            addLog ("Could not start " + displayName + ": " + (getCurrentException() as string)) severityLevel:3
-            return -1
+            addLog ("Could not start " + displayName + ".") severityLevel:3
+            return processResult
         )
+        local outputTask = undefined
+        local errorTask = undefined
+        if (captureOutput) do (
+            try (outputTask = processObject.StandardOutput.ReadToEndAsync()) catch (outputTask = undefined)
+            try (errorTask = processObject.StandardError.ReadToEndAsync()) catch (errorTask = undefined)
+        )
+        if (inputContent != undefined) do (
+            try (
+                local inputWriter = dotNetObject "System.IO.StreamWriter" processObject.StandardInput.BaseStream (dotNetObject "System.Text.UTF8Encoding" false)
+                inputWriter.Write (inputContent + "\n")
+                inputWriter.Flush()
+                inputWriter.Dispose()
+            ) catch()
+        )
+        try (processObject.StandardInput.Close()) catch()
         while (not processObject.HasExited and not isCancelRequested) do (
             (dotNetClass "System.Windows.Forms.Application").DoEvents()
             (dotNetClass "System.Threading.Thread").Sleep 30
         )
-        if (isCancelRequested and not processObject.HasExited) do try (processObject.Kill()) catch()
-        local exitCodeNumber = -1
-        try (exitCodeNumber = processObject.ExitCode) catch()
+        if (isCancelRequested and not processObject.HasExited) do (
+            try (processObject.Kill()) catch()
+            processResult.isCancelled = true
+        )
+        try (processObject.WaitForExit 5000) catch()
+        try (processResult.exitCode = processObject.ExitCode) catch()
+        if (outputTask != undefined) do try (processResult.outputText = outputTask.Result as string) catch()
+        if (errorTask != undefined) do try (processResult.errorText = errorTask.Result as string) catch()
         try (processObject.Dispose()) catch()
-        return exitCodeNumber
+        return processResult
+    ),
+
+    -- Quotes one command-line argument with the standard Windows rules, so quotes and backslashes survive.
+    fn quoteProcessArgument argumentText = (
+        local quotedText = "\""
+        local backslashCount = 0
+        for charIndex in 1 to argumentText.count do (
+            local currentCharacter = argumentText[charIndex]
+            if (currentCharacter == "\\") then (
+                backslashCount += 1
+            ) else if (currentCharacter == "\"") then (
+                for slashIndex in 1 to (backslashCount * 2 + 1) do quotedText += "\\"
+                quotedText += "\""
+                backslashCount = 0
+            ) else (
+                for slashIndex in 1 to backslashCount do quotedText += "\\"
+                quotedText += currentCharacter
+                backslashCount = 0
+            )
+        )
+        for slashIndex in 1 to (backslashCount * 2) do quotedText += "\\"
+        quotedText += "\""
+        return quotedText
+    ),
+
+    -- File paths cannot contain quotes; plain quoting keeps the form WinRAR and 7-Zip already accept.
+    fn quoteFilePath filePath = (
+        return ("\"" + filePath + "\"")
+    ),
+
+    fn outputMentionsWrongPassword processResult = (
+        local combinedText = toLower (processResult.outputText + "\n" + processResult.errorText)
+        return (findString combinedText "wrong password" != undefined)
+    ),
+
+    fn onPasswordShowChanged senderObject eventArgs = (
+        try (senderObject.Tag.UseSystemPasswordChar = not senderObject.Checked) catch()
+        return true
+    ),
+
+    fn onPasswordTextChanged senderObject eventArgs = (
+        try (senderObject.Tag.Enabled = ((senderObject.Text as string).count > 0)) catch()
+        return true
+    ),
+
+    -- Returns the typed password, or undefined when the user cancels. The text is never logged or saved.
+    fn askArchivePassword archiveFileName isRetry = (
+        local passwordForm = dotNetObject "System.Windows.Forms.Form"
+        passwordForm.Text = "Password required"
+        passwordForm.FormBorderStyle = (dotNetClass "System.Windows.Forms.FormBorderStyle").FixedToolWindow
+        passwordForm.ClientSize = dotNetObject "System.Drawing.Size" 400 178
+        passwordForm.StartPosition = if (mainForm != undefined) then (dotNetClass "System.Windows.Forms.FormStartPosition").CenterParent else (dotNetClass "System.Windows.Forms.FormStartPosition").CenterScreen
+        passwordForm.ShowInTaskbar = false
+        passwordForm.TopMost = true
+        applyFormTheme passwordForm
+
+        local messageLabel = dotNetObject "System.Windows.Forms.Label"
+        messageLabel.Location = dotNetObject "System.Drawing.Point" 14 12
+        messageLabel.Size = dotNetObject "System.Drawing.Size" 372 40
+        messageLabel.AutoEllipsis = true
+        messageLabel.ForeColor = themeTextColor()
+        messageLabel.Text = archiveFileName + " is protected with a password.\nEnter the password to extract it."
+        passwordForm.Controls.Add messageLabel
+
+        local passwordBorderPanel = dotNetObject "System.Windows.Forms.Panel"
+        passwordBorderPanel.Location = dotNetObject "System.Drawing.Point" 14 58
+        passwordBorderPanel.Size = dotNetObject "System.Drawing.Size" 372 26
+        passwordBorderPanel.BackColor = themeInputBorderColor()
+        passwordForm.Controls.Add passwordBorderPanel
+
+        local passwordBox = dotNetObject "System.Windows.Forms.TextBox"
+        applyTextInputTheme passwordBox
+        passwordBox.Multiline = false
+        passwordBox.BorderStyle = (dotNetClass "System.Windows.Forms.BorderStyle").None
+        passwordBox.Location = dotNetObject "System.Drawing.Point" 6 5
+        passwordBox.Size = dotNetObject "System.Drawing.Size" 360 18
+        passwordBox.UseSystemPasswordChar = true
+        passwordBorderPanel.Controls.Add passwordBox
+
+        local retryLabel = dotNetObject "System.Windows.Forms.Label"
+        retryLabel.Location = dotNetObject "System.Drawing.Point" 14 90
+        retryLabel.Size = dotNetObject "System.Drawing.Size" 372 18
+        retryLabel.ForeColor = themeAccentColor()
+        retryLabel.Text = "Wrong password. Please try again."
+        retryLabel.Visible = isRetry
+        passwordForm.Controls.Add retryLabel
+
+        local showPasswordCheck = dotNetObject "System.Windows.Forms.CheckBox"
+        showPasswordCheck.Text = "Show password"
+        showPasswordCheck.Location = dotNetObject "System.Drawing.Point" 14 140
+        showPasswordCheck.Size = dotNetObject "System.Drawing.Size" 150 24
+        applyCheckBoxTheme showPasswordCheck
+        showPasswordCheck.Tag = passwordBox
+        passwordForm.Controls.Add showPasswordCheck
+
+        local extractButton = dotNetObject "System.Windows.Forms.Button"
+        extractButton.Text = "Extract"
+        extractButton.Location = dotNetObject "System.Drawing.Point" 206 138
+        extractButton.Size = dotNetObject "System.Drawing.Size" 96 28
+        extractButton.DialogResult = (dotNetClass "System.Windows.Forms.DialogResult").OK
+        extractButton.Enabled = false
+        applyButtonTheme extractButton accentButton:true
+        passwordForm.Controls.Add extractButton
+        passwordBox.Tag = extractButton
+
+        local cancelButton = dotNetObject "System.Windows.Forms.Button"
+        cancelButton.Text = "Cancel"
+        cancelButton.Location = dotNetObject "System.Drawing.Point" 308 138
+        cancelButton.Size = dotNetObject "System.Drawing.Size" 78 28
+        cancelButton.DialogResult = (dotNetClass "System.Windows.Forms.DialogResult").Cancel
+        applyButtonTheme cancelButton
+        passwordForm.Controls.Add cancelButton
+
+        passwordForm.AcceptButton = extractButton
+        passwordForm.CancelButton = cancelButton
+        -- Tab order puts the caret in the password field when the window opens; setting ActiveControl
+        -- before the window is shown can throw in newer .NET versions.
+        passwordBorderPanel.TabIndex = 0
+        passwordBox.TabIndex = 0
+        showPasswordCheck.TabIndex = 1
+        extractButton.TabIndex = 2
+        cancelButton.TabIndex = 3
+        dotNet.addEventHandler passwordBox "TextChanged" onPasswordTextChanged
+        dotNet.addEventHandler showPasswordCheck "CheckedChanged" onPasswordShowChanged
+        dotNet.addEventHandler showPasswordCheck "CheckedChanged" onThemedCheckStateChanged
+        -- Keep the handler wrappers alive while .NET owns them; a collected wrapper crashes 3ds Max on the next event.
+        dotNet.setLifetimeControl passwordBox #dotnet
+        dotNet.setLifetimeControl showPasswordCheck #dotnet
+
+        local dialogResult = undefined
+        try (
+            if (mainForm != undefined) then (dialogResult = passwordForm.ShowDialog mainForm) else (dialogResult = passwordForm.ShowDialog())
+        ) catch (dialogResult = undefined)
+        local passwordText = undefined
+        if (dialogResult == (dotNetClass "System.Windows.Forms.DialogResult").OK) do passwordText = passwordBox.Text as string
+        try (dotNet.removeAllEventHandlers passwordBox) catch()
+        try (dotNet.removeAllEventHandlers showPasswordCheck) catch()
+        try (passwordBox.Text = "") catch()
+        try (passwordForm.Dispose()) catch()
+        if (passwordText == "") do passwordText = undefined
+        return passwordText
+    ),
+
+    -- True when the archive needs a password. A placeholder password is passed so the tool never prompts.
+    fn archiveNeedsPassword providerData archiveFilePath = (
+        if (providerData.providerType == #winrar) then (
+            local winrarResult = runResponsiveProcess providerData.executablePath ("t -inul -p- " + quoteFilePath archiveFilePath) providerData.displayName
+            return (winrarResult.exitCode == 11)
+        )
+        local listResult = runResponsiveProcess providerData.executablePath ("l -slt -bd -y -pDropperPasswordProbe " + quoteFilePath archiveFilePath) providerData.displayName captureOutput:true
+        if (findString listResult.outputText "Encrypted = +" != undefined) do return true
+        return (outputMentionsWrongPassword listResult)
+    ),
+
+    -- Returns #accepted, #wrong, #failed or #cancelled.
+    fn testArchive providerData archiveFilePath passwordText = (
+        if (providerData.providerType == #winrar) then (
+            local passwordSwitch = if (passwordText == undefined) then "-p-" else quoteProcessArgument ("-p" + passwordText)
+            local winrarResult = runResponsiveProcess providerData.executablePath ("t -inul " + passwordSwitch + " " + quoteFilePath archiveFilePath) providerData.displayName
+            if (winrarResult.isCancelled) do return #cancelled
+            if (winrarResult.exitCode == 0) do return #accepted
+            if (winrarResult.exitCode == 11) do return #wrong
+            return #failed
+        )
+        local testArguments = "t -bd -y "
+        if (passwordText != undefined) do testArguments += "-sccUTF-8 "
+        local testResult = runResponsiveProcess providerData.executablePath (testArguments + quoteFilePath archiveFilePath) providerData.displayName inputContent:passwordText captureOutput:true
+        if (testResult.isCancelled) do return #cancelled
+        if (testResult.exitCode == 0) do return #accepted
+        if (outputMentionsWrongPassword testResult) do return #wrong
+        return #failed
+    ),
+
+    -- Tests the archive and, when it is protected, asks for the password until it is right or the user cancels.
+    fn unlockArchive archiveTask providerData stagedArchivePath passwordSession = (
+        local unlockData = DropperArchiveUnlockData()
+        local archiveFileName = (dotNetClass "System.IO.Path").GetFileName archiveTask.sourceFilePath
+        setStatus ("Checking " + providerData.displayName)
+        local needsPassword = archiveNeedsPassword providerData stagedArchivePath
+        if (isCancelRequested) do (
+            unlockData.state = #cancelled
+            return unlockData
+        )
+        if (not needsPassword) do (
+            local openState = testArchive providerData stagedArchivePath undefined
+            if (openState == #accepted) do (
+                unlockData.state = #open
+                return unlockData
+            )
+            if (openState != #wrong) do (
+                unlockData.state = openState
+                return unlockData
+            )
+        )
+        addLog ("Password-protected archive: " + archiveFileName)
+        if (passwordSession.lastPassword != undefined) do (
+            setStatus ("Trying the previous password for " + archiveFileName)
+            if ((testArchive providerData stagedArchivePath passwordSession.lastPassword) == #accepted) do (
+                unlockData.state = #accepted
+                unlockData.passwordText = passwordSession.lastPassword
+                return unlockData
+            )
+        )
+        local isRetry = false
+        local isFinished = false
+        while (not isFinished) do (
+            setStatus ("Waiting for the password for " + archiveFileName)
+            local passwordText = undefined
+            local isDialogShown = true
+            try (passwordText = askArchivePassword archiveFileName isRetry) catch (
+                isDialogShown = false
+                passwordText = undefined
+            )
+            if (not isDialogShown) then (
+                addLog ("Could not show the password window for: " + archiveFileName) severityLevel:3
+                unlockData.state = #cancelled
+                isFinished = true
+            ) else if (passwordText == undefined) then (
+                unlockData.state = #userCancelled
+                isFinished = true
+            ) else (
+                setStatus ("Checking the password for " + archiveFileName)
+                local passwordState = testArchive providerData stagedArchivePath passwordText
+                if (passwordState == #accepted) then (
+                    unlockData.state = #accepted
+                    unlockData.passwordText = passwordText
+                    passwordSession.lastPassword = passwordText
+                    isFinished = true
+                ) else if (passwordState == #wrong) then (
+                    addLog ("Wrong password for: " + archiveFileName) severityLevel:2
+                    isRetry = true
+                ) else (
+                    unlockData.state = passwordState
+                    isFinished = true
+                )
+            )
+            passwordText = undefined
+        )
+        return unlockData
     ),
 
     fn copyStagedOutput stagedOutputPath targetFolderPath = (
@@ -2329,7 +2663,7 @@ struct DropperAppManager (
         return true
     ),
 
-    fn extractWithExternalProvider archiveTask providerData = (
+    fn extractWithExternalProvider archiveTask providerData passwordSession = (
         local stagingFolderPath = (dotNetClass "System.IO.Path").Combine ((dotNetClass "System.IO.Path").GetTempPath()) ("DropperStaging_" + createGuidString())
         local stagedOutputPath = (dotNetClass "System.IO.Path").Combine stagingFolderPath "out"
         (dotNetClass "System.IO.Directory").CreateDirectory stagedOutputPath
@@ -2339,24 +2673,39 @@ struct DropperAppManager (
             cleanupStagingFolder stagingFolderPath
             return false
         )
-        local probeArguments = ""
-        local extractArguments = ""
-        if (providerData.providerType == #sevenzip) then (
-            probeArguments = "t -bd -y \"" + stagedArchivePath + "\""
-            extractArguments = "x -bd -y \"" + stagedArchivePath + "\" -o\"" + stagedOutputPath + "\""
-        ) else (
-            probeArguments = "t -inul \"" + stagedArchivePath + "\""
-            extractArguments = "x -y -inul \"" + stagedArchivePath + "\" \"" + normalizeFolderPath stagedOutputPath + "\""
-        )
-        setStatus ("Checking " + providerData.displayName)
-        if ((runResponsiveProcess providerData.executablePath probeArguments providerData.displayName) != 0) do (
-            addLog (providerData.displayName + " cannot read: " + archiveTask.sourceFilePath) severityLevel:3
+        local archiveFileName = (dotNetClass "System.IO.Path").GetFileName archiveTask.sourceFilePath
+        local unlockData = unlockArchive archiveTask providerData stagedArchivePath passwordSession
+        if (unlockData.state == #userCancelled) do (
+            addLog ("Password entry was cancelled. Skipped: " + archiveFileName) severityLevel:2
+            archiveTask.isSkippedByUser = true
             cleanupStagingFolder stagingFolderPath
             return false
         )
-        setStatus ("Extracting " + (dotNetClass "System.IO.Path").GetFileName archiveTask.sourceFilePath)
-        if ((runResponsiveProcess providerData.executablePath extractArguments providerData.displayName) != 0) do (
-            addLog (providerData.displayName + " could not extract: " + archiveTask.sourceFilePath) severityLevel:3
+        if (unlockData.state != #open and unlockData.state != #accepted) do (
+            if (unlockData.state != #cancelled) do addLog (providerData.displayName + " cannot read: " + archiveTask.sourceFilePath) severityLevel:3
+            cleanupStagingFolder stagingFolderPath
+            return false
+        )
+        local passwordText = unlockData.passwordText
+        unlockData.passwordText = undefined
+        local extractArguments = ""
+        if (providerData.providerType == #sevenzip) then (
+            extractArguments = "x -bd -y "
+            if (passwordText != undefined) do extractArguments += "-sccUTF-8 "
+            extractArguments += quoteFilePath stagedArchivePath + " -o" + quoteFilePath stagedOutputPath
+        ) else (
+            -- WinRAR has no standard-input password option, so its password goes in the switch it runs with; it is never logged.
+            local passwordSwitch = if (passwordText == undefined) then "-p-" else quoteProcessArgument ("-p" + passwordText)
+            extractArguments = "x -y -inul " + passwordSwitch + " " + quoteFilePath stagedArchivePath + " " + quoteFilePath (normalizeFolderPath stagedOutputPath)
+        )
+        setStatus ("Extracting " + archiveFileName)
+        local stdinPassword = if (providerData.providerType == #sevenzip) then passwordText else undefined
+        local extractResult = runResponsiveProcess providerData.executablePath extractArguments providerData.displayName inputContent:stdinPassword
+        passwordText = undefined
+        stdinPassword = undefined
+        extractArguments = ""
+        if (extractResult.exitCode != 0) do (
+            if (not extractResult.isCancelled) do addLog (providerData.displayName + " could not extract: " + archiveTask.sourceFilePath) severityLevel:3
             cleanupStagingFolder stagingFolderPath
             return false
         )
@@ -2409,7 +2758,7 @@ struct DropperAppManager (
         return isSuccessful
     ),
 
-    fn extractArchiveTask archiveTask = (
+    fn extractArchiveTask archiveTask passwordSession = (
         local providerData = getArchiveProvider archiveTask.sourceFilePath
         if (providerData == undefined) do (
             local fileExtension = toLower ((dotNetClass "System.IO.Path").GetExtension archiveTask.sourceFilePath)
@@ -2421,10 +2770,18 @@ struct DropperAppManager (
             return false
         )
         if (providerData.providerType == #dotnetzip) then (
+            -- Windows ZIP cannot open encrypted entries, so protected ZIP files go through the bundled 7-Zip.
+            local bundledProvider = getBundledSevenZipProvider()
+            if (bundledProvider != undefined) then (
+                setStatus ("Checking " + (dotNetClass "System.IO.Path").GetFileName archiveTask.sourceFilePath)
+                if (archiveNeedsPassword bundledProvider archiveTask.sourceFilePath) do return extractWithExternalProvider archiveTask bundledProvider passwordSession
+            ) else (
+                addLog "The bundled 7-Zip is missing; password-protected ZIP files cannot be opened. Reinstall Dropper to restore it." severityLevel:2
+            )
             setStatus ("Extracting " + (dotNetClass "System.IO.Path").GetFileName archiveTask.sourceFilePath)
             return extractZipArchive archiveTask
         )
-        return extractWithExternalProvider archiveTask providerData
+        return extractWithExternalProvider archiveTask providerData passwordSession
     ),
 
     fn queueNestedArchives archiveTasks completedTask = (
@@ -2442,19 +2799,23 @@ struct DropperAppManager (
 
     fn extractArchiveTree archiveFilePath extractionRoot = (
         local archiveTasks = #(DropperArchiveTaskData sourceFilePath:archiveFilePath targetFolderPath:extractionRoot depth:0 isTopLevel:true)
+        local passwordSession = DropperPasswordSessionData()
+        local isTreeExtracted = true
         local taskIndex = 1
-        while (taskIndex <= archiveTasks.count and not isCancelRequested) do (
+        while (taskIndex <= archiveTasks.count and not isCancelRequested and isTreeExtracted) do (
             local archiveTask = archiveTasks[taskIndex]
             taskIndex += 1
-            local isSuccessful = extractArchiveTask archiveTask
+            local isSuccessful = extractArchiveTask archiveTask passwordSession
             if (isSuccessful) then (
                 addLog ("Extracted: " + archiveTask.sourceFilePath) severityLevel:1
                 archiveTasks = queueNestedArchives archiveTasks archiveTask
             ) else if (archiveTask.isTopLevel) do (
-                return false
+                if (archiveTask.isSkippedByUser) do isCurrentItemSkipped = true
+                isTreeExtracted = false
             )
         )
-        return (not isCancelRequested)
+        passwordSession.lastPassword = undefined
+        return (isTreeExtracted and not isCancelRequested)
     ),
 
     fn processArchiveContents extractionRoot archiveFilePath placementData:undefined = (
@@ -2474,15 +2835,53 @@ struct DropperAppManager (
 
     fn processArchiveFile archiveFilePath placementData:undefined = (
         local extractionRoot = ""
+        local isNewExtractionFolder = false
         try (
+            isNewExtractionFolder = not (dotNetClass "System.IO.Directory").Exists (getExtractionRootPath archiveFilePath)
             extractionRoot = getExtractionRoot archiveFilePath
             addLog ("Archive destination: " + extractionRoot)
         ) catch (
             addLog ("Archive setup failed: " + (getCurrentException() as string)) severityLevel:3
             return false
         )
-        if (not extractArchiveTree archiveFilePath extractionRoot) do return false
+        if (not extractArchiveTree archiveFilePath extractionRoot) do (
+            -- Do not leave an empty folder behind when nothing was extracted, for example after a cancelled password.
+            if (isNewExtractionFolder) do removeEmptyFolder extractionRoot
+            return false
+        )
         return processArchiveContents extractionRoot archiveFilePath placementData:placementData
+    ),
+
+    -- A dropped folder is handled like an extracted archive: pick the model, merge or import it, and relink
+    -- textures from the folder. The folder is only read; nothing in it is extracted, copied or changed.
+    fn processDroppedFolder folderPath placementData:undefined = (
+        local fullFolderPath = normalizeFolderPath ((dotNetClass "System.IO.Path").GetFullPath folderPath)
+        local folderSourcePath = trimRight fullFolderPath "\\"
+        if ((dotNetClass "System.IO.Path").GetPathRoot fullFolderPath == fullFolderPath) do (
+            addLog ("A whole drive cannot be dropped. Drop the folder that holds the model: " + fullFolderPath) severityLevel:3
+            return false
+        )
+        addLog ("Folder: " + folderSourcePath)
+        local maxCandidate = selectMaxCandidate fullFolderPath
+        local isSuccessful = false
+        if (maxCandidate != undefined) do isSuccessful = processModelCandidate maxCandidate fullFolderPath layerSourceFilePath:folderSourcePath placementData:placementData
+        if (not isSuccessful) do (
+            local fallbackCandidate = selectFallbackCandidate fullFolderPath
+            if (fallbackCandidate != undefined) then (
+                isSuccessful = processModelCandidate fallbackCandidate fullFolderPath layerSourceFilePath:folderSourcePath placementData:placementData
+            ) else if (maxCandidate == undefined) do (
+                local maxFileCount = (findFilesByExtensions fullFolderPath #(".max")).count
+                local archiveFilePaths = findFilesByExtensions fullFolderPath #(".zip", ".rar", ".7z")
+                if (maxFileCount > 0) then (
+                    addLog ("No MAX file was merged from the folder: " + folderSourcePath) severityLevel:2
+                ) else if (archiveFilePaths.count > 0) then (
+                    addLog ("No model was found in the folder, only archives. Drop the archive itself to extract it: " + folderSourcePath) severityLevel:3
+                ) else (
+                    addLog ("No supported model was found in the folder: " + folderSourcePath) severityLevel:3
+                )
+            )
+        )
+        return isSuccessful
     ),
 
     fn processDirectModel modelFilePath placementData:undefined = (
@@ -2527,13 +2926,25 @@ struct DropperAppManager (
         local placementData = DropperPlacementData()
         local successfulCount = 0
         local failedCount = 0
+        local skippedCount = 0
 
         for sourceFilePath in sourceFilePaths while (not isCancelRequested) do (
-            if ((dotNetClass "System.IO.File").Exists sourceFilePath) then (
+            if ((dotNetClass "System.IO.Directory").Exists sourceFilePath) then (
+                local isFolderSuccessful = false
+                setStatus ("Processing folder " + (dotNetClass "System.IO.Path").GetFileName (trimRight sourceFilePath "\\"))
+                try (
+                    isFolderSuccessful = processDroppedFolder sourceFilePath placementData:placementData
+                ) catch (
+                    addLog ("Folder processing failed: " + sourceFilePath + " | " + (getCurrentException() as string)) severityLevel:3
+                    isFolderSuccessful = false
+                )
+                if (isFolderSuccessful) then successfulCount += 1 else failedCount += 1
+            ) else if ((dotNetClass "System.IO.File").Exists sourceFilePath) then (
                 local fileExtension = toLower ((dotNetClass "System.IO.Path").GetExtension sourceFilePath)
                 local isSuccessful = false
                 local isDeferredImage = false
                 setStatus ("Processing " + (dotNetClass "System.IO.Path").GetFileName sourceFilePath)
+                isCurrentItemSkipped = false
                 try (
                     if (isArchiveExtension fileExtension) then (
                         isSuccessful = processArchiveFile sourceFilePath placementData:placementData
@@ -2550,8 +2961,9 @@ struct DropperAppManager (
                     isSuccessful = false
                 )
                 if (not isDeferredImage) do (
-                    if (isSuccessful) then successfulCount += 1 else failedCount += 1
+                    if (isSuccessful) then successfulCount += 1 else if (isCurrentItemSkipped) then skippedCount += 1 else failedCount += 1
                 )
+                isCurrentItemSkipped = false
             ) else (
                 addLog ("File does not exist: " + sourceFilePath) severityLevel:2
                 failedCount += 1
@@ -2568,8 +2980,13 @@ struct DropperAppManager (
             addLog "Processing was cancelled." severityLevel:2
             setStatus "Cancelled"
         ) else if (failedCount > 0) then (
-            addLog ("Completed: " + (successfulCount as string) + " successful, " + (failedCount as string) + " failed") severityLevel:2
+            local summaryContent = "Completed: " + (successfulCount as string) + " successful, " + (failedCount as string) + " failed"
+            if (skippedCount > 0) do summaryContent += ", " + (skippedCount as string) + " skipped"
+            addLog summaryContent severityLevel:2
             showRandomStatusPromotion prefixContent:"Done! "
+        ) else if (skippedCount > 0) then (
+            addLog ("Completed: " + (successfulCount as string) + " successful, " + (skippedCount as string) + " skipped") severityLevel:2
+            if (successfulCount > 0) then showRandomStatusPromotion prefixContent:"Done! " else setStatus "Skipped"
         ) else (
             addLog ("Completed: " + (successfulCount as string) + " successful") severityLevel:1
             showRandomStatusPromotion prefixContent:"Done! "
