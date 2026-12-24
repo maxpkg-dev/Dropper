@@ -65,7 +65,9 @@ function Convert-TagToVersion {
 
 function Invoke-Release {
 	$projectRoot = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\')
-	$distPath = Join-Path $projectRoot 'dist'
+	# MaxPkg Packager 2.x builds into max-package\dist; older builds used dist in the project root.
+	$distPath = Join-Path $projectRoot 'max-package\dist'
+	if (-not [IO.Directory]::Exists($distPath)) { $distPath = Join-Path $projectRoot 'dist' }
 	Set-Location -LiteralPath $projectRoot
 
 	Write-Host 'Dropper - GitHub Release' -ForegroundColor Cyan
